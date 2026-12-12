@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,11 +148,41 @@ func (a *AppController) onReady() {
 		}
 	})
 
-	if !cfg.Node.WizardCompleted {
+	// If the user already has installed engines or configured models/decisions (e.g. after switching
+	// from Portable to MSI Installed mode), mark onboarding complete and go straight to the main window.
+	wizardDone := cfg.Node.WizardCompleted
+	if !wizardDone && hasExistingSetup(cfg) {
+		wizardDone = true
+		_ = a.mgr.UpdateConfig(func(c *config.Config) {
+			c.Node.WizardCompleted = true
+		})
+	}
+
+	if !wizardDone {
 		a.OpenWizardWindow()
 	} else if !mygo.App.WasOpenedAtLogin() {
 		a.OpenMainWindow()
 	}
+}
+
+func hasExistingSetup(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if strings.TrimSpace(cfg.Providers.Decision.Model) != "" ||
+		len(cfg.Providers.Ollama.ExposedModels) > 0 ||
+		len(cfg.Providers.LAMQ.ExposedModels) > 0 {
+		return true
+	}
+	if dir := strings.TrimSpace(cfg.Node.DataDir); dir != "" {
+		if _, err := os.Stat(filepath.Join(dir, "bin", "ollama", "ollama.exe")); err == nil {
+			return true
+		}
+		if _, err := os.Stat(filepath.Join(dir, "models", "ollama")); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *AppController) setupTray() {
@@ -825,17 +858,20 @@ func (a *AppController) buildMainView(winRef **mygo.Window) func() {
 						})
 					})
 
-					// Bottom Utility Bar with rich Tooltips & 3-state theme switcher
+					// Bottom Utility Bar: compact, understated icon buttons (theme, wizard, tray minimize)
 					ui.Row().Style(
 						s.Width(s.Fill),
 						s.Padding(10, 12),
 						s.Gap(6),
+						s.Align(s.Center),
 						s.BorderWidth(1, 0, 0, 0),
 						s.BorderColor(views.ColHairline),
 					).Children(func() {
-						views.IconBtn(views.IconWand, "向导", views.BtnGhost, a.OpenWizardWindow).
-							Tooltip("重新打开初始化向导").
-							Style(views.Grow1)
+						ui.Text(version.Display()).Style(views.Faint, views.Tabular, views.Grow1, s.SingleLine(true))
+
+						views.IconBtn(views.IconWand, "", s.Of(views.BtnGhost, s.Gap(0), s.Padding(6, 8)), a.OpenWizardWindow).
+							Label("初始化向导").
+							Tooltip("重新打开初始化向导")
 
 						views.IconBtnDynamic(
 							func() *ui.SVG {
@@ -849,7 +885,7 @@ func (a *AppController) buildMainView(winRef **mygo.Window) func() {
 								}
 							},
 							func() string { return "" },
-							s.Of(views.BtnGhost, s.Gap(0), s.Padding(7, 9)),
+							s.Of(views.BtnGhost, s.Gap(0), s.Padding(6, 8)),
 							func() {
 								var next string
 								switch themeMode.Peek() {
@@ -875,7 +911,7 @@ func (a *AppController) buildMainView(winRef **mygo.Window) func() {
 							}
 						})
 
-						views.IconBtn(views.IconMinimize, "", s.Of(views.BtnGhost, s.Gap(0), s.Padding(7, 9)), func() {
+						views.IconBtn(views.IconMinimize, "", s.Of(views.BtnGhost, s.Gap(0), s.Padding(6, 8)), func() {
 							if w := *winRef; w != nil && !w.IsDestroyed() {
 								w.Close()
 							}

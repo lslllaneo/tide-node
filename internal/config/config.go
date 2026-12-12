@@ -295,7 +295,9 @@ func DefaultConfigPath() string {
 	return "config.yaml"
 }
 
-// Load reads config.yaml from path; if it does not exist, creates and persists DefaultConfig().
+// Load reads config.yaml from path; if it does not exist, attempts to restore from
+// <defaultDataDir>/config.backup.yaml (e.g. when migrating from Portable to MSI Installed mode),
+// otherwise creates and persists DefaultConfig().
 func Load(path string) (*Config, bool, error) {
 	if path == "" {
 		path = DefaultConfigPath()
@@ -304,10 +306,18 @@ func Load(path string) (*Config, bool, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg := DefaultConfig()
-			if saveErr := Save(path, cfg); saveErr != nil {
-				return cfg, true, fmt.Errorf("create default config: %w", saveErr)
+			restored := false
+			backupPath := filepath.Join(defaultDataDir(), "config.backup.yaml")
+			if bData, bErr := os.ReadFile(backupPath); bErr == nil && len(bData) > 0 {
+				if yaml.Unmarshal(bData, cfg) == nil {
+					cfg.Normalize()
+					restored = true
+				}
 			}
-			return cfg, true, nil
+			if saveErr := Save(path, cfg); saveErr != nil {
+				return cfg, !restored, fmt.Errorf("create default config: %w", saveErr)
+			}
+			return cfg, !restored, nil
 		}
 		return nil, false, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -442,7 +452,24 @@ func Save(path string, cfg *Config) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+
+	// Best-effort mirror to <data_dir>/config.backup.yaml so upgrading between Portable & MSI Installed mode
+	// or reinstalling the client preserves all models, tokens, and settings automatically.
+	if cfg != nil && strings.TrimSpace(cfg.Node.DataDir) != "" {
+		if info, err := os.Stat(cfg.Node.DataDir); err == nil && info.IsDir() {
+			backupPath := filepath.Join(cfg.Node.DataDir, "config.backup.yaml")
+			if !strings.EqualFold(filepath.Clean(backupPath), filepath.Clean(path)) {
+				bTmp := backupPath + ".tmp"
+				if os.WriteFile(bTmp, data, 0o600) == nil {
+					_ = os.Rename(bTmp, backupPath)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Clone returns a deep copy of Config so callers can mutate safely.

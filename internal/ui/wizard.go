@@ -337,6 +337,16 @@ func (a *AppController) buildWizardView(win *mygo.Window, onComplete func()) fun
 						}
 					}).Disabled(func() bool { return step.Get() == 0 })
 
+					views.IconBtn(nil, "跳过引导", views.BtnSubtle, func() {
+						_ = a.mgr.UpdateConfig(func(c *config.Config) {
+							c.Node.WizardCompleted = true
+						})
+						win.Close()
+						if onComplete != nil {
+							onComplete()
+						}
+					})
+
 					ui.Spacer()
 
 					ui.Text(func() string {
