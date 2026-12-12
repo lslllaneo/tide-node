@@ -15,6 +15,7 @@ import (
 	"tide-node/internal/providers"
 	"tide-node/internal/providers/decision"
 	"tide-node/internal/providers/immich"
+	"tide-node/internal/providers/lamq"
 	"tide-node/internal/providers/ollama"
 	"tide-node/internal/providers/vision"
 	"tide-node/internal/providers/whisper"
@@ -61,6 +62,9 @@ func main() {
 	// Register standard Provider plugins (L4).
 	_ = reg.Register(ollama.New(mgr.Config, catalog, func(line string) {
 		mgr.Log(core.LogInfo, "ollama", line)
+	}))
+	_ = reg.Register(lamq.New(mgr.Config, catalog, func(line string) {
+		mgr.Log(core.LogInfo, "lamq", line)
 	}))
 	_ = reg.Register(immich.New(mgr.Config, catalog, func(line string) {
 		mgr.Log(core.LogInfo, "immich_ml", line)

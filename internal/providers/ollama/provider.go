@@ -87,13 +87,68 @@ func (p *Provider) resolveBinary() string {
 	return ""
 }
 
+func (p *Provider) hasMLXRuntime(binPath string) bool {
+	if binPath == "" {
+		return false
+	}
+	baseLib := filepath.Join(filepath.Dir(binPath), "lib", "ollama")
+	entries, err := os.ReadDir(baseLib)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(strings.ToLower(e.Name()), "mlx") {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Provider) mlxZipURL(preset string) string {
+	if p.catalog != nil {
+		if u := p.catalog.Ollama.MLXPortableURL[preset]; u != "" {
+			return u
+		}
+		if u := p.catalog.Ollama.MLXPortableURL["default"]; u != "" {
+			return u
+		}
+	}
+	return "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64-mlx.zip"
+}
+
+func (p *Provider) installMLXOverlay(ctx context.Context, destDir string, report func(string, float64, string)) error {
+	cfg := p.getCfg()
+	preset := cfg.Node.MirrorPreset
+	mlxURL := p.mlxZipURL(preset)
+	mlxZip := filepath.Join(cfg.Node.DataDir, "downloads", "ollama-windows-amd64-mlx.zip")
+
+	report("downloading", 60, "正在下载 Ollama Windows MLX-CUDA 扩展包...")
+	if err := process.DownloadFile(ctx, mlxURL, mlxZip, "", func(stage string, pct float64, msg string) {
+		report(stage, 60+pct*0.28, "MLX-CUDA: "+msg)
+	}); err != nil {
+		return fmt.Errorf("下载 Ollama MLX-CUDA 扩展包失败: %w", err)
+	}
+	report("extracting", 89, "正在解压 MLX-CUDA 运行时组件...")
+	if err := process.ExtractZip(ctx, mlxZip, destDir, func(stage string, pct float64, msg string) {
+		report(stage, 89+pct*0.10, "MLX-CUDA: "+msg)
+	}); err != nil {
+		return fmt.Errorf("解压 Ollama MLX-CUDA 扩展包失败: %w", err)
+	}
+	_ = os.Remove(mlxZip)
+	return nil
+}
+
 func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
 	bin := p.resolveBinary()
 	if bin != "" {
+		detail := fmt.Sprintf("已就绪 · 仅 GGUF，点更新可补装 MLX (%s)", bin)
+		if p.hasMLXRuntime(bin) {
+			detail = fmt.Sprintf("已就绪 · 含 MLX-CUDA (%s)", bin)
+		}
 		return providers.EnvReport{
 			Ready:      true,
 			Installed:  true,
-			Detail:     fmt.Sprintf("已就绪 (%s)", bin),
+			Detail:     detail,
 			CanAutoFix: false,
 		}
 	}
@@ -139,15 +194,26 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 	}
 
 	report("downloading", 1, "正在下载便携版 Ollama...")
-	if err := process.DownloadFile(ctx, rawURL, zipPath, "", report); err != nil {
+	if err := process.DownloadFile(ctx, rawURL, zipPath, "", func(stage string, pct float64, msg string) {
+		report(stage, 1+pct*0.45, msg)
+	}); err != nil {
 		return fmt.Errorf("下载便携版 Ollama 失败: %w", err)
 	}
 
-	report("extracting", 5, "正在解压便携版 Ollama...")
-	if err := process.ExtractZip(ctx, zipPath, destDir, report); err != nil {
+	report("extracting", 48, "正在解压便携版 Ollama...")
+	if err := process.ExtractZip(ctx, zipPath, destDir, func(stage string, pct float64, msg string) {
+		report(stage, 48+pct*0.10, msg)
+	}); err != nil {
 		return fmt.Errorf("解压便携版 Ollama 失败: %w", err)
 	}
 	_ = os.Remove(zipPath)
+
+	// Also install official Windows MLX-CUDA overlay so MLX-packaged Ollama models work on NVIDIA GPUs.
+	if err := p.installMLXOverlay(ctx, destDir, report); err != nil {
+		if p.onLog != nil {
+			p.onLog("警告：未能安装 MLX-CUDA 扩展包，仅 GGUF 模型可用: " + err.Error())
+		}
+	}
 
 	report("done", 100, "便携版 Ollama 安装完成")
 	return nil
@@ -349,13 +415,19 @@ func (p *Provider) LatestVersion(ctx context.Context) (string, error) {
 	return rel.TagName, nil
 }
 
-// Upgrade checks GitHub latest release first; skips download if already on the latest version.
+// Upgrade checks GitHub latest release first; if already latest but missing MLX-CUDA overlay, installs the overlay only.
 func (p *Provider) Upgrade(ctx context.Context, targetVersion string, progress chan<- providers.Progress) error {
 	cur := p.CurrentVersion(ctx)
+	bin := p.resolveBinary()
+	hasMLX := p.hasMLXRuntime(bin)
+	alreadyLatest := false
 	if cur != "" && (targetVersion == "" || strings.EqualFold(targetVersion, "latest")) {
 		if latest, err := p.LatestVersion(ctx); err == nil && latest != "" {
 			if strings.EqualFold(strings.TrimPrefix(cur, "v"), strings.TrimPrefix(latest, "v")) {
-				return fmt.Errorf("ALREADY_UP_TO_DATE:%s", cur)
+				alreadyLatest = true
+				if hasMLX {
+					return fmt.Errorf("ALREADY_UP_TO_DATE:%s", cur)
+				}
 			}
 		}
 	}
@@ -388,16 +460,26 @@ func (p *Provider) Upgrade(ctx context.Context, targetVersion string, progress c
 		}
 	}
 
-	report("downloading", 5, "正在下载最新版便携 Ollama（模型目录不受影响）...")
-	if err := process.DownloadFile(ctx, rawURL, zipPath, "", report); err != nil {
-		return fmt.Errorf("下载便携版 Ollama 失败: %w", err)
+	if !alreadyLatest {
+		report("downloading", 5, "正在下载最新版便携 Ollama（模型目录不受影响）...")
+		if err := process.DownloadFile(ctx, rawURL, zipPath, "", func(stage string, pct float64, msg string) {
+			report(stage, 5+pct*0.42, msg)
+		}); err != nil {
+			return fmt.Errorf("下载便携版 Ollama 失败: %w", err)
+		}
+		report("extracting", 48, "正在更新便携版 Ollama 程序文件...")
+		if err := process.ExtractZip(ctx, zipPath, destDir, func(stage string, pct float64, msg string) {
+			report(stage, 48+pct*0.10, msg)
+		}); err != nil {
+			return fmt.Errorf("解压便携版 Ollama 失败: %w", err)
+		}
+		_ = os.Remove(zipPath)
 	}
-	report("extracting", 70, "正在更新便携版 Ollama 程序文件...")
-	if err := process.ExtractZip(ctx, zipPath, destDir, report); err != nil {
-		return fmt.Errorf("解压便携版 Ollama 失败: %w", err)
+
+	if err := p.installMLXOverlay(ctx, destDir, report); err != nil {
+		return err
 	}
-	_ = os.Remove(zipPath)
-	report("done", 100, "便携版 Ollama 更新完成")
+	report("done", 100, "便携版 Ollama 与 MLX-CUDA 组件更新完成")
 
 	if wasRunning {
 		return p.Start(ctx)

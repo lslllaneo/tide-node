@@ -1,0 +1,175 @@
+name: Build & Release
+
+on:
+  push:
+    # 方式 1：推送 v* 标签自动构建发布（如 git tag v0.6.0 && git push origin v0.6.0）
+    tags:
+      - "v*"
+    # 方式 2：修改 internal/version/version.go 中的版本号并推送到 main 自动打标并发布
+    branches:
+      - main
+    paths:
+      - "internal/version/version.go"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号（留空则自动读取 internal/version/version.go，例如 0.6.0）"
+        required: false
+        default: ""
+      prerelease:
+        description: "标记为 Pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Windows amd64 & Publish Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target version & check if release needed
+        id: ver
+        run: |
+          $rawVer = ""
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}".Trim() -ne "") {
+            $rawVer = "${{ inputs.version }}".Trim()
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $rawVer = "${{ github.ref_name }}".Trim()
+          } else {
+            $content = Get-Content -Raw -Path "internal/version/version.go"
+            if ($content -match 'Version\s*=\s*"([^"]+)"') {
+              $rawVer = $Matches[1].Trim()
+            } else {
+              Write-Error "无法从 internal/version/version.go 解析 Version 常量"
+              exit 1
+            }
+          }
+
+          $cleanVer = $rawVer.TrimStart("v", "V")
+          $tagName = "v$cleanVer"
+
+          # 如果是 push 到 main 触发，仅当该版本 Tag 尚不存在时才执行发布（防止改注释重复触发）
+          $shouldRelease = "true"
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -ne "tag") {
+            $existing = git tag -l $tagName
+            if ($existing -and $existing.Trim() -eq $tagName) {
+              Write-Host "版本 $tagName 已存在，跳过自动发布。"
+              $shouldRelease = "false"
+            }
+          }
+
+          $isPre = "false"
+          if ("${{ inputs.prerelease }}" -eq "true" -or $cleanVer -match "-") {
+            $isPre = "true"
+          }
+
+          "version=$cleanVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "should_release=$shouldRelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved version=$cleanVer tag=$tagName should_release=$shouldRelease prerelease=$isPre"
+
+      - name: Setup Go
+        if: steps.ver.outputs.should_release == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & Test
+        if: steps.ver.outputs.should_release == 'true'
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Build Windows Release Executable & Archive
+        if: steps.ver.outputs.should_release == 'true'
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # 构建带图标与版本信息的 Windows GUI 单文件
+          .\scripts\build.ps1 -Version $ver -Output "dist/tide-node.exe" -RegenIcon
+
+          $exeName = "tide-node-$tag-windows-amd64.exe"
+          $zipName = "tide-node-$tag-windows-amd64.zip"
+
+          Copy-Item "dist/tide-node.exe" "dist/$exeName" -Force
+
+          # 打包绿色便携压缩包（包含单文件与说明文档）
+          $stageDir = "dist/stage"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "dist/tide-node.exe" "$stageDir/tide-node.exe" -Force
+          if (Test-Path "README.md") {
+            Copy-Item "README.md" "$stageDir/README.md" -Force
+          }
+          Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/$zipName" -Force
+          Remove-Item -Recurse -Force $stageDir
+
+          # 生成 SHA256 校验文件
+          $hashes = @()
+          foreach ($f in @($exeName, $zipName)) {
+            $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
+            $hashes += "$h  $f"
+          }
+          $hashes -join "`n" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding UTF8
+
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload Build Artifacts
+        if: steps.ver.outputs.should_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tide-node-${{ steps.ver.outputs.tag }}-windows-amd64
+          path: |
+            dist/tide-node-${{ steps.ver.outputs.tag }}-windows-amd64.exe
+            dist/tide-node-${{ steps.ver.outputs.tag }}-windows-amd64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create or Update GitHub Release
+        if: steps.ver.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $exe = "dist/tide-node-$tag-windows-amd64.exe"
+          $zip = "dist/tide-node-$tag-windows-amd64.zip"
+          $sums = "dist/SHA256SUMS.txt"
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; updating assets..."
+            gh release upload $tag $exe $zip $sums --clobber
+          } else {
+            $args = @(
+              "release", "create", $tag,
+              $exe, $zip, $sums,
+              "--title", "Tide Node $tag",
+              "--generate-notes",
+              "--target", "${{ github.sha }}"
+            )
+            if ("${{ steps.ver.outputs.prerelease }}" -eq "true") {
+              $args += "--prerelease"
+            }
+            & gh @args
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          }

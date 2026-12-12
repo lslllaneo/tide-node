@@ -44,7 +44,8 @@ type runtimeConfig struct {
 
 // Server is the single-port LAN API gateway with dynamic longest-prefix routing and 6-layer middleware.
 type Server struct {
-	bridge NodeBridge
+	bridge   NodeBridge
+	llmCache *llmModelCache
 
 	cfgPtr    atomic.Pointer[runtimeConfig]
 	routesPtr atomic.Pointer[[]mountedRoute]
@@ -56,6 +57,16 @@ type Server struct {
 	transport http.RoundTripper
 }
 
+func (s *Server) getTransport() http.RoundTripper {
+	s.mu.Lock()
+	rt := s.transport
+	s.mu.Unlock()
+	if rt != nil {
+		return rt
+	}
+	return http.DefaultTransport
+}
+
 // SetTransport sets an optional custom RoundTripper (primarily for in-memory unit tests).
 func (s *Server) SetTransport(rt http.RoundTripper) {
 	s.mu.Lock()
@@ -65,7 +76,8 @@ func (s *Server) SetTransport(rt http.RoundTripper) {
 
 func NewServer(cfg config.GatewayConfig, bridge NodeBridge) *Server {
 	s := &Server{
-		bridge: bridge,
+		bridge:   bridge,
+		llmCache: newLLMModelCache(),
 	}
 	s.UpdateConfig(cfg)
 	empty := make([]mountedRoute, 0)
@@ -117,9 +129,13 @@ func (s *Server) ReloadRoutes(specs []providers.RouteSpec) {
 		if len(mounted[i].spec.Prefix) != len(mounted[j].spec.Prefix) {
 			return len(mounted[i].spec.Prefix) > len(mounted[j].spec.Prefix)
 		}
-		return mounted[i].spec.Prefix < mounted[j].spec.Prefix
+		if mounted[i].spec.Prefix != mounted[j].spec.Prefix {
+			return mounted[i].spec.Prefix < mounted[j].spec.Prefix
+		}
+		return mounted[i].spec.ProviderID < mounted[j].spec.ProviderID
 	})
 	s.routesPtr.Store(&mounted)
+	s.llmCache.replace(make(map[string]string))
 }
 
 func (s *Server) Start() error {
@@ -223,12 +239,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Layer 3: Longest-prefix dynamic route lookup.
-	route, matched := s.matchRoute(r.URL.Path)
-	if !matched {
+	// Layer 3: Longest-prefix dynamic route lookup (supports multiple backends sharing /v1/).
+	matchedRoutes := s.matchRoutes(r.URL.Path)
+	if len(matchedRoutes) == 0 {
 		writeJSONError(sr, http.StatusNotFound, "route_not_found", "", "未找到匹配的算力引擎路由或引擎未启用")
 		return
 	}
+	route := matchedRoutes[0]
 
 	// Layer 4: Constant-time dynamic authentication (Bearer Token or Path Key).
 	switch route.spec.Auth {
@@ -272,7 +289,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Layer 6: Reverse proxy (with SSE zero-buffer flush if enabled).
+	// Layer 6: Reverse proxy (with unified model-aware /v1/ dispatch & SSE zero-buffer flush).
+	if len(matchedRoutes) > 1 && route.spec.Prefix == "/v1/" {
+		s.serveUnifiedV1(sr, r, matchedRoutes)
+		return
+	}
 	route.proxy.ServeHTTP(sr, r)
 }
 
@@ -295,19 +316,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func (s *Server) matchRoute(path string) (mountedRoute, bool) {
+func (s *Server) matchRoutes(path string) []mountedRoute {
 	routes := *s.routesPtr.Load()
+	var matched []mountedRoute
+	matchedPrefix := ""
 	for _, rt := range routes {
 		pref := rt.spec.Prefix
+		if matchedPrefix != "" && pref != matchedPrefix {
+			break
+		}
+		hit := false
 		if strings.HasSuffix(pref, "/") {
-			if strings.HasPrefix(path, pref) || path == strings.TrimSuffix(pref, "/") {
-				return rt, true
-			}
+			hit = strings.HasPrefix(path, pref) || path == strings.TrimSuffix(pref, "/")
 		} else {
-			if path == pref || strings.HasPrefix(path, pref+"/") {
-				return rt, true
-			}
+			hit = path == pref || strings.HasPrefix(path, pref+"/")
+		}
+		if hit {
+			matchedPrefix = pref
+			matched = append(matched, rt)
 		}
 	}
-	return mountedRoute{}, false
+	return matched
 }

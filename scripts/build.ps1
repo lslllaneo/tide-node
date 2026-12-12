@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.5.0",
+    [string]$Version = "",
     [string]$Output = "tide-node.exe",
     [switch]$RegenIcon
 )
@@ -9,6 +9,14 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $verFile = Join-Path $repoRoot "internal\version\version.go"
+        if ((Test-Path $verFile) -and ((Get-Content -Raw $verFile) -match 'Version\s*=\s*"([^"]+)"')) {
+            $Version = $Matches[1].Trim()
+        } else {
+            $Version = "0.5.0"
+        }
+    }
     if ($RegenIcon) {
         go run ./scripts/gen_icon_syso.go
     }

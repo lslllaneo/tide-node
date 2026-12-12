@@ -61,9 +61,16 @@ func (b *fakeBridge) AuditLog(remoteIP, method, redactedPath string, status int,
 
 func TestGatewayPipeline_AuthRoutingDNDAndRedaction(t *testing.T) {
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var bodyBytes []byte
+		if r.Body != nil {
+			bodyBytes, _ = io.ReadAll(r.Body)
+		}
 		switch r.URL.Host {
 		case "127.0.0.1:11434":
-			resp := textResp(http.StatusOK, "data: ollama:"+r.URL.Path+"\n\n")
+			if r.URL.Path == "/v1/models" {
+				return textResp(http.StatusOK, `{"object":"list","data":[{"id":"qwen3.5:9b","object":"model"}]}`), nil
+			}
+			resp := textResp(http.StatusOK, "data: ollama:"+r.URL.Path+":"+string(bodyBytes)+"\n\n")
 			resp.Header.Set("Content-Type", "text/event-stream")
 			return resp, nil
 		case "127.0.0.1:3003":
@@ -74,6 +81,13 @@ func TestGatewayPipeline_AuthRoutingDNDAndRedaction(t *testing.T) {
 			return textResp(http.StatusOK, "vision:"+r.URL.Path), nil
 		case "127.0.0.1:3006":
 			return textResp(http.StatusOK, "whisper:"+r.URL.Path), nil
+		case "127.0.0.1:3007":
+			if r.URL.Path == "/v1/models" {
+				return textResp(http.StatusOK, `{"object":"list","data":[{"id":"shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB","object":"model"}]}`), nil
+			}
+			resp := textResp(http.StatusOK, "data: lamq:"+r.URL.Path+":"+string(bodyBytes)+"\n\n")
+			resp.Header.Set("Content-Type", "text/event-stream")
+			return resp, nil
 		default:
 			return textResp(http.StatusBadGateway, "unknown host"), nil
 		}
@@ -84,6 +98,7 @@ func TestGatewayPipeline_AuthRoutingDNDAndRedaction(t *testing.T) {
 	uDecision, _ := url.Parse("http://127.0.0.1:3004")
 	uVision, _ := url.Parse("http://127.0.0.1:3005")
 	uWhisper, _ := url.Parse("http://127.0.0.1:3006")
+	uLAMQ, _ := url.Parse("http://127.0.0.1:3007")
 
 	bridge := newFakeBridge("ready")
 	gw := NewServer(config.GatewayConfig{
@@ -102,6 +117,7 @@ func TestGatewayPipeline_AuthRoutingDNDAndRedaction(t *testing.T) {
 		{ProviderID: "decision", Prefix: "/v1/systemone", Upstream: uDecision, Auth: providers.AuthBearerToken, Resource: providers.ResourceCPU},
 		{ProviderID: "vision", Prefix: "/v1/vision/", Upstream: uVision, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU},
 		{ProviderID: "whisper", Prefix: "/v1/audio/", Upstream: uWhisper, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU},
+		{ProviderID: "lamq", Prefix: "/v1/", Upstream: uLAMQ, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU, SupportSSE: true},
 	})
 
 	h := gw.Handler()
@@ -156,14 +172,35 @@ func TestGatewayPipeline_AuthRoutingDNDAndRedaction(t *testing.T) {
 		t.Fatalf("expected whisper upstream, got %d %q", rec.Code, rec.Body.String())
 	}
 
-	// 4. OpenAI /v1/chat/completions hits ollama
-	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	// 3d. Unified GET /v1/models aggregates models from BOTH Ollama and LookAtMyQuant
+	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("Authorization", "Bearer secret-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ollama:/v1/chat/completions") {
-		t.Fatalf("expected ollama upstream, got %d %q", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "qwen3.5:9b") ||
+		!strings.Contains(rec.Body.String(), "Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB") {
+		t.Fatalf("expected merged /v1/models containing both backends, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 4. Unified POST /v1/chat/completions routes by JSON "model" field (preserving intact body)
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"qwen3.5:9b","messages":[]}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ollama:/v1/chat/completions:") || !strings.Contains(rec.Body.String(), `"qwen3.5:9b"`) {
+		t.Fatalf("expected ollama upstream with intact body, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB","messages":[]}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "lamq:/v1/chat/completions:") || !strings.Contains(rec.Body.String(), "LookAtMyQuant") {
+		t.Fatalf("expected lamq upstream with intact body, got %d %q", rec.Code, rec.Body.String())
 	}
 
 	// 5. Missing/bad bearer -> 401

@@ -246,6 +246,24 @@ func TranslateError(err error) FriendlyError {
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	switch {
+	case strings.Contains(low, "requires mlx") || strings.Contains(low, "mlx runtime"):
+		return FriendlyError{
+			Title:  "当前 Ollama 缺少 MLX-CUDA 运行时",
+			Detail: "该模型需要 Ollama MLX-CUDA 扩展组件 (mlx_cuda_v13)。你本机可能把 MLX 安装在了系统盘 Ollama 目录，而 Tide Node 启动的是数据盘便携版 Ollama。",
+			Action: "请前往「引擎」页点击 Ollama 的「更新引擎」，自动补装匹配版本的 MLX-CUDA 扩展包",
+		}
+	case strings.Contains(low, "manifest unknown") || strings.Contains(low, "pull model manifest: file does not exist"):
+		return FriendlyError{
+			Title:  "模型或标签不存在",
+			Detail: "Ollama 官方仓库未找到该模型 Tag：" + msg,
+			Action: "请检查模型名称拼写，或从搜索结果中选择可用规格",
+		}
+	case strings.Contains(low, "connection refused") || strings.Contains(low, "connectex"):
+		return FriendlyError{
+			Title:  "无法连接本地推理引擎",
+			Detail: "目标服务未响应，请确认对应引擎已在“引擎”页启动。",
+			Action: "前往“引擎”页检查运行状态",
+		}
 	case strings.Contains(low, "address already in use") || strings.Contains(low, "only one usage of each socket address"):
 		return FriendlyError{
 			Title:  "监听端口被占用",

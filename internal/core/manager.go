@@ -73,6 +73,7 @@ type GatewayMetrics struct {
 	AvgLatencyMs  int64
 	LastRequestAt time.Time
 	OllamaReqs    int64
+	LAMQReqs      int64
 	ImmichReqs    int64
 	DecisionReqs  int64
 	VisionReqs    int64
@@ -154,6 +155,7 @@ type Manager struct {
 	mLatencyMs   atomic.Int64
 	mLastReqUnix atomic.Int64
 	mOllamaReqs  atomic.Int64
+	mLAMQReqs    atomic.Int64
 	mImmichReqs  atomic.Int64
 	mDecideReqs  atomic.Int64
 	mVisionReqs  atomic.Int64
@@ -309,6 +311,8 @@ func (m *Manager) AuditLog(remoteIP, method, redactedPath string, status int, la
 			m.mWhisperReqs.Add(1)
 		case strings.HasPrefix(redactedPath, "/immich/"):
 			m.mImmichReqs.Add(1)
+		case strings.HasPrefix(redactedPath, "/lamq/"):
+			m.mLAMQReqs.Add(1)
 		case strings.HasPrefix(redactedPath, "/v1/"):
 			m.mOllamaReqs.Add(1)
 		}
@@ -332,6 +336,7 @@ func (m *Manager) Metrics() GatewayMetrics {
 		AvgLatencyMs:  avg,
 		LastRequestAt: last,
 		OllamaReqs:    m.mOllamaReqs.Load(),
+		LAMQReqs:      m.mLAMQReqs.Load(),
 		ImmichReqs:    m.mImmichReqs.Load(),
 		DecisionReqs:  m.mDecideReqs.Load(),
 		VisionReqs:    m.mVisionReqs.Load(),
@@ -354,6 +359,8 @@ func (m *Manager) IsProviderEnabled(id string) bool {
 	switch id {
 	case "ollama":
 		return m.cfg.Providers.Ollama.Enabled
+	case "lamq":
+		return m.cfg.Providers.LAMQ.Enabled
 	case "immich_ml":
 		return m.cfg.Providers.ImmichML.Enabled
 	case "decision":
@@ -372,6 +379,8 @@ func (m *Manager) SetProviderEnabled(ctx context.Context, id string, enabled boo
 		switch id {
 		case "ollama":
 			c.Providers.Ollama.Enabled = enabled
+		case "lamq":
+			c.Providers.LAMQ.Enabled = enabled
 		case "immich_ml":
 			c.Providers.ImmichML.Enabled = enabled
 		case "decision":
@@ -588,7 +597,7 @@ func (m *Manager) unloadAllGPUProviders(ctx context.Context, trackForResume bool
 				errMu.Unlock()
 			} else {
 				m.Log(LogInfo, prov.Meta().ID, "已完成显存释放")
-				if trackForResume && prov.Meta().ID == "immich_ml" {
+				if trackForResume && (prov.Meta().ID == "immich_ml" || prov.Meta().ID == "lamq") {
 					m.stateMu.Lock()
 					m.dndPaused[prov.Meta().ID] = true
 					m.stateMu.Unlock()
@@ -1049,15 +1058,27 @@ func (m *Manager) Endpoints() []EndpointCard {
 	port := cfg.ListenPort()
 	base := fmt.Sprintf("http://%s:%s", ip, port)
 
+	var llmBackends []string
+	if cfg.Providers.Ollama.Enabled {
+		llmBackends = append(llmBackends, "Ollama")
+	}
+	if cfg.Providers.LAMQ.Enabled {
+		llmBackends = append(llmBackends, "LookAtMyQuant")
+	}
+	llmSubtitle := "供内网 AI 工具、OpenWebUI、自建媒体工具调用（按 model 自动路由到对应推理引擎）"
+	if len(llmBackends) > 0 {
+		llmSubtitle = fmt.Sprintf("统一聚合 %s，按请求 model 字段自动路由，/v1/models 合并展示全部模型", strings.Join(llmBackends, " + "))
+	}
+
 	return []EndpointCard{
 		{
 			ID:          "openai",
-			Title:       "OpenAI 兼容接口 (Ollama LLM)",
-			Subtitle:    "供内网 AI 工具、OpenWebUI、自建媒体工具调用",
+			Title:       "OpenAI 兼容统一大模型接口 (LLM)",
+			Subtitle:    llmSubtitle,
 			URL:         base + "/v1",
 			AuthHeader:  "Authorization: Bearer " + cfg.Gateway.BearerToken,
 			ExampleCurl: fmt.Sprintf(`curl %s/v1/models -H "Authorization: Bearer %s"`, base, cfg.Gateway.BearerToken),
-			Enabled:     cfg.Providers.Ollama.Enabled,
+			Enabled:     cfg.Providers.Ollama.Enabled || cfg.Providers.LAMQ.Enabled,
 		},
 		{
 			ID:          "immich",
@@ -1184,7 +1205,7 @@ func (m *Manager) ProbeAll(ctx context.Context) []ProbeResult {
 	sysBody := []byte(`{"state":{"filename":"probe.png","has_exif_camera":false},"questions":{"ok":{"type":"bool","prompt":"probe"}}}`)
 	return []ProbeResult{
 		run("health", "网关 /health", http.MethodGet, "/health", "", nil),
-		run("openai", "OpenAI /v1", http.MethodGet, "/v1/models", cfg.Gateway.BearerToken, nil),
+		run("openai", "统一 LLM /v1", http.MethodGet, "/v1/models", cfg.Gateway.BearerToken, nil),
 		run("immich", "Immich ML", http.MethodGet, "/immich/"+cfg.Gateway.ImmichPathKey+"/ping", "", nil),
 		run("vision", "Vision", http.MethodGet, "/v1/vision/health", cfg.Gateway.BearerToken, nil),
 		run("whisper", "Whisper", http.MethodGet, "/v1/audio/health", cfg.Gateway.BearerToken, nil),

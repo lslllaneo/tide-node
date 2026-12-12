@@ -2,6 +2,9 @@ ollama:
   portable_url:
     default: "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
     cn: "https://gh-proxy.com/https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+  mlx_portable_url:
+    default: "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64-mlx.zip"
+    cn: "https://gh-proxy.com/https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64-mlx.zip"
   recommended_models_12gb:
     - id: "qwen3.5:9b"
       label: "原生多模态主力（文本+图像，12GB 全显存流畅，约 6.5GB）"
@@ -51,3 +54,22 @@ vision:
 whisper:
   default_extra: "cuda"
   default_model: "large-v3-turbo"
+
+lamq:
+  source_zip_url:
+    default: "https://github.com/ShinMegamiBoson/lookatmyquant/archive/refs/heads/main.zip"
+    cn: "https://gh-proxy.com/https://github.com/ShinMegamiBoson/lookatmyquant/archive/refs/heads/main.zip"
+  python_version: "3.12"
+  default_device: "cuda"
+  default_router_mode: "stock"
+  default_model: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"
+  recommended_models:
+    - id: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"
+      label: "Qwen4 35B MoE 极限冷热分层量化（约 3.5GB 显存/内存 + 10.6GB 闪存流式）"
+      vram_mb: 4200
+    - id: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"
+      label: "Qwen4 35B MoE 高精度 CUDA 打包版（适合 16GB+ 显存或混合卸载）"
+      vram_mb: 14336
+    - id: "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB"
+      label: "Inkling-2-Mini 轻量极限量化模型（约 5.4GB，12GB 显存全速流畅）"
+      vram_mb: 5600

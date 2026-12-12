@@ -47,10 +47,19 @@ type ScheduleConfig struct {
 
 type ProvidersConfig struct {
 	Ollama   OllamaConfig   `yaml:"ollama"`
+	LAMQ     LAMQConfig     `yaml:"lamq"`
 	ImmichML ImmichMLConfig `yaml:"immich_ml"`
 	Decision DecisionConfig `yaml:"decision"`
 	Vision   VisionConfig   `yaml:"vision"`
 	Whisper  WhisperConfig  `yaml:"whisper"`
+}
+
+type LAMQConfig struct {
+	Enabled      bool   `yaml:"enabled"`
+	InternalPort int    `yaml:"internal_port"`
+	Device       string `yaml:"device,omitempty"`      // "cuda" | "cpu"
+	RouterMode   string `yaml:"router_mode,omitempty"` // "stock" | "balanced" | "fast"
+	Model        string `yaml:"model,omitempty"`       // Active HF repo id, e.g. "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"
 }
 
 type OllamaConfig struct {
@@ -98,14 +107,25 @@ type WhisperConfig struct {
 // Catalog defines externalized engine URLs, mirrors, and recommended models.
 type Catalog struct {
 	Ollama   OllamaCatalog   `yaml:"ollama"`
+	LAMQ     LAMQCatalog     `yaml:"lamq"`
 	ImmichML ImmichMLCatalog `yaml:"immich_ml"`
 	Decision DecisionCatalog `yaml:"decision"`
 	Vision   VisionCatalog   `yaml:"vision"`
 	Whisper  WhisperCatalog  `yaml:"whisper"`
 }
 
+type LAMQCatalog struct {
+	SourceZipURL      map[string]string  `yaml:"source_zip_url"`
+	PythonVersion     string             `yaml:"python_version"`
+	DefaultDevice     string             `yaml:"default_device"`
+	DefaultRouterMode string             `yaml:"default_router_mode"`
+	DefaultModel      string             `yaml:"default_model"`
+	RecommendedModels []RecommendedModel `yaml:"recommended_models"`
+}
+
 type OllamaCatalog struct {
 	PortableURL           map[string]string  `yaml:"portable_url"`
+	MLXPortableURL        map[string]string  `yaml:"mlx_portable_url"`
 	RecommendedModels12GB []RecommendedModel `yaml:"recommended_models_12gb"`
 }
 
@@ -191,6 +211,13 @@ func DefaultConfig() *Config {
 				Enabled:      true,
 				KeepAlive:    "5m",
 				InternalPort: 11434,
+			},
+			LAMQ: LAMQConfig{
+				Enabled:      false,
+				InternalPort: 3007,
+				Device:       "cuda",
+				RouterMode:   "stock",
+				Model:        "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB",
 			},
 			ImmichML: ImmichMLConfig{
 				Enabled:         false,
@@ -328,6 +355,18 @@ func (c *Config) Normalize() {
 	}
 	if strings.TrimSpace(c.Providers.Ollama.KeepAlive) == "" {
 		c.Providers.Ollama.KeepAlive = "5m"
+	}
+	if c.Providers.LAMQ.InternalPort <= 0 {
+		c.Providers.LAMQ.InternalPort = 3007
+	}
+	if strings.TrimSpace(c.Providers.LAMQ.Device) == "" {
+		c.Providers.LAMQ.Device = "cuda"
+	}
+	if strings.TrimSpace(c.Providers.LAMQ.RouterMode) == "" {
+		c.Providers.LAMQ.RouterMode = "stock"
+	}
+	if strings.TrimSpace(c.Providers.LAMQ.Model) == "" {
+		c.Providers.LAMQ.Model = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"
 	}
 	if c.Providers.ImmichML.InternalPort <= 0 {
 		c.Providers.ImmichML.InternalPort = 3003
