@@ -56,10 +56,22 @@ func TestNativeImmichCheckEnvAndSubdirExtract(t *testing.T) {
 		t.Fatal("server/ file should NOT have been extracted")
 	}
 
-	// Simulate created venv python.exe -> CheckEnv must report Installed=true.
+	// Simulate partial install (only venv python.exe without deps/shims) -> must report Installed=false & CanAutoFix=true.
 	venvPy := p.venvPythonPath()
 	_ = os.MkdirAll(filepath.Dir(venvPy), 0o755)
 	_ = os.WriteFile(venvPy, []byte("stub"), 0o644)
+
+	repPartial := p.CheckEnv(context.Background())
+	if !repPartial.Ready || repPartial.Installed || !repPartial.CanAutoFix {
+		t.Fatalf("expected partial env report Installed=false & CanAutoFix=true, got %+v", repPartial)
+	}
+
+	// Complete deps + Windows shims -> CheckEnv must report Installed=true.
+	sp := p.sitePackagesDir()
+	_ = os.MkdirAll(filepath.Join(sp, "uvicorn"), 0o755)
+	_ = os.MkdirAll(filepath.Join(sp, "onnxruntime"), 0o755)
+	_ = os.WriteFile(filepath.Join(sp, "sitecustomize.py"), []byte("# shim\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(sp, "fcntl.py"), []byte("# shim\n"), 0o644)
 
 	rep2 := p.CheckEnv(context.Background())
 	if !rep2.Ready || !rep2.Installed {

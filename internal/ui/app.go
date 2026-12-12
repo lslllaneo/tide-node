@@ -169,7 +169,7 @@ func hasExistingSetup(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	if strings.TrimSpace(cfg.Providers.Decision.Model) != "" ||
+	if len(cfg.Providers.Decision.EffectiveModels()) > 0 ||
 		len(cfg.Providers.Ollama.ExposedModels) > 0 ||
 		len(cfg.Providers.LAMQ.ExposedModels) > 0 {
 		return true

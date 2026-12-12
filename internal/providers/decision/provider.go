@@ -64,7 +64,7 @@ func (p *Provider) usesGPU() bool {
 		return false
 	}
 	mode := strings.ToLower(strings.TrimSpace(dc.Mode))
-	return mode == "ollama" || (mode == "auto" && strings.TrimSpace(dc.Model) != "")
+	return mode == "ollama" || (mode == "auto" && len(dc.EffectiveModels()) > 0)
 }
 
 func (p *Provider) Meta() providers.ProviderMeta {
@@ -122,10 +122,18 @@ func (p *Provider) activeDescription() string {
 	if !dc.ForceCPU {
 		devTag = "GPU"
 	}
+	models := dc.EffectiveModels()
+	defModel := dc.DefaultModel()
+	formatModels := func() string {
+		if len(models) > 1 {
+			return fmt.Sprintf("Ollama %s 等 %d 个 (%s)", defModel, len(models), devTag)
+		}
+		return fmt.Sprintf("Ollama %s (%s)", defModel, devTag)
+	}
 	switch mode {
 	case "ollama":
-		if strings.TrimSpace(dc.Model) != "" {
-			return fmt.Sprintf("Ollama %s (%s)", dc.Model, devTag)
+		if defModel != "" {
+			return formatModels()
 		}
 		return "Ollama 开源模型（请在模型库或设置中选择模型）"
 	case "external":
@@ -136,8 +144,8 @@ func (p *Provider) activeDescription() string {
 	case "builtin":
 		return "builtin-systemone (CPU 规则)"
 	default: // auto
-		if strings.TrimSpace(dc.Model) != "" {
-			return fmt.Sprintf("Ollama %s (%s)", dc.Model, devTag)
+		if defModel != "" {
+			return formatModels()
 		}
 		if ext := p.resolveExternalBinary(); ext != "" {
 			return filepath.Base(ext) + " (CPU)"
@@ -189,7 +197,7 @@ func (p *Provider) Start(ctx context.Context) error {
 	mode := strings.ToLower(strings.TrimSpace(cfg.Providers.Decision.Mode))
 	ext := p.resolveExternalBinary()
 
-	if mode == "external" || (mode == "auto" && ext != "" && strings.TrimSpace(cfg.Providers.Decision.Model) == "") {
+	if mode == "external" || (mode == "auto" && ext != "" && len(cfg.Providers.Decision.EffectiveModels()) == 0) {
 		if ext == "" {
 			return fmt.Errorf("未检测到外部决策引擎 ollaya.exe")
 		}
@@ -246,7 +254,7 @@ func (p *Provider) startEmbeddedServer() error {
 		cfg := p.getCfg()
 		dc := cfg.Providers.Decision
 		mode := strings.ToLower(strings.TrimSpace(dc.Mode))
-		if mode == "ollama" || (mode == "auto" && strings.TrimSpace(dc.Model) != "") {
+		if mode == "ollama" || (mode == "auto" && len(dc.EffectiveModels()) > 0) {
 			reqCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			defer cancel()
 			oReq, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, p.ollamaBaseURL()+"/api/version", nil)
@@ -272,9 +280,48 @@ func (p *Provider) startEmbeddedServer() error {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok",
-			"device": dev,
-			"engine": p.activeDescription(),
+			"status":        "ok",
+			"device":        dev,
+			"engine":        p.activeDescription(),
+			"default_model": dc.DefaultModel(),
+			"models":        dc.EffectiveModels(),
+		})
+	})
+	mux.HandleFunc("/v1/systemone/models", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, `{"error":{"code":"method_not_allowed","message":"GET required"}}`, http.StatusMethodNotAllowed)
+			return
+		}
+		cfg := p.getCfg()
+		dc := cfg.Providers.Decision
+		dev := "cpu"
+		if p.usesGPU() {
+			dev = "gpu"
+		}
+		models := dc.EffectiveModels()
+		if len(models) == 0 {
+			models = []string{"builtin-systemone-cpu"}
+		}
+		def := dc.DefaultModel()
+		if def == "" {
+			def = "builtin-systemone-cpu"
+		}
+		items := make([]map[string]any, 0, len(models))
+		for _, m := range models {
+			items = append(items, map[string]any{
+				"id":      m,
+				"object":  "model",
+				"default": strings.EqualFold(m, def),
+				"device":  dev,
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object":        "list",
+			"default_model": def,
+			"device":        dev,
+			"models":        models,
+			"data":          items,
 		})
 	})
 	mux.HandleFunc("/v1/systemone", p.handleSystemOne)
@@ -410,11 +457,8 @@ func (p *Provider) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	dc := cfg.Providers.Decision
 	mode := strings.ToLower(strings.TrimSpace(dc.Mode))
 
-	// Resolve target open-source model: explicit request model > configured decision model.
-	targetModel := strings.TrimSpace(req.Model)
-	if targetModel == "" {
-		targetModel = strings.TrimSpace(dc.Model)
-	}
+	// Resolve target open-source model: explicit request model > configured default decision model.
+	targetModel := dc.ResolveModel(req.Model)
 
 	useOllama := mode == "ollama" || (mode == "auto" && targetModel != "")
 	if useOllama {
@@ -599,7 +643,26 @@ func buildNativeSystemOneQuestions(questions map[string]SystemOneQuestion) map[s
 				"instructions": instr,
 			}
 			if q.Criteria != nil {
-				item["criteria"] = q.Criteria
+				switch cv := q.Criteria.(type) {
+				case []any:
+					crit := make(map[string]any, len(cv))
+					for _, raw := range cv {
+						if s := strings.TrimSpace(fmt.Sprint(raw)); s != "" {
+							crit[s] = s
+						}
+					}
+					item["criteria"] = crit
+				case []string:
+					crit := make(map[string]any, len(cv))
+					for _, s := range cv {
+						if trimmed := strings.TrimSpace(s); trimmed != "" {
+							crit[trimmed] = trimmed
+						}
+					}
+					item["criteria"] = crit
+				default:
+					item["criteria"] = q.Criteria
+				}
 			} else if len(q.Choices) > 0 {
 				crit := make(map[string]any, len(q.Choices))
 				for _, c := range q.Choices {
@@ -773,6 +836,7 @@ func (p *Provider) evalViaOllamaChat(ctx context.Context, model string, forceCPU
 	chatBody, err := json.Marshal(map[string]any{
 		"model":   model,
 		"stream":  false,
+		"think":   false,
 		"format":  schema,
 		"options": options,
 		"messages": []map[string]string{

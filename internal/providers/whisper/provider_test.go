@@ -36,6 +36,17 @@ func TestWhisperCheckEnvRoutesAndCacheManagement(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(venvPy), 0o755)
 	_ = os.WriteFile(venvPy, []byte("stub"), 0o644)
 
+	repPartial := p.CheckEnv(context.Background())
+	if !repPartial.Ready || repPartial.Installed || !repPartial.CanAutoFix {
+		t.Fatalf("expected partial install Installed=false & CanAutoFix=true, got %+v", repPartial)
+	}
+
+	sp := p.sitePackagesDir()
+	for _, pkg := range []string{"fastapi", "uvicorn", "faster_whisper", "ctranslate2", "av"} {
+		_ = os.MkdirAll(filepath.Join(sp, pkg), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(sp, "sitecustomize.py"), []byte("# shim\n"), 0o644)
+
 	rep2 := p.CheckEnv(context.Background())
 	if !rep2.Ready || !rep2.Installed {
 		t.Fatalf("expected Installed=true, got %+v", rep2)

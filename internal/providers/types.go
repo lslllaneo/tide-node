@@ -137,3 +137,9 @@ type VersionedProvider interface {
 	LatestVersion(ctx context.Context) (string, error)
 	Upgrade(ctx context.Context, targetVersion string, progress chan<- Progress) error
 }
+
+// Reinstaller is an optional capability for providers supporting dependency verification,
+// repair, or clean reinstallation while preserving downloaded user models and caches.
+type Reinstaller interface {
+	Reinstall(ctx context.Context, progress chan<- Progress) error
+}

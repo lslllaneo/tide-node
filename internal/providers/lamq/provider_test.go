@@ -206,12 +206,23 @@ func TestLAMQCheckEnvRoutesPullListAndDelete(t *testing.T) {
 		t.Fatalf("expected incomplete repo excluded from ListModels, got %+v (err=%v)", listInc, err)
 	}
 
-	// 8. Installed CheckEnv when runner + src + venv exist
+	// 8. Partial install (runner + src + venv python only, e.g. aborted mid-install) must report Installed=false & CanAutoFix=true.
 	_ = p.ensureRunnerScript()
 	_ = os.MkdirAll(p.sourceDir(), 0o755)
 	_ = os.WriteFile(filepath.Join(p.sourceDir(), "pyproject.toml"), []byte("[project]\nname='lookatmyquant'\n"), 0o644)
 	_ = os.MkdirAll(filepath.Dir(p.venvPythonPath()), 0o755)
 	_ = os.WriteFile(p.venvPythonPath(), []byte("stub"), 0o644)
+	repPartial := p.CheckEnv(context.Background())
+	if !repPartial.Ready || repPartial.Installed || !repPartial.CanAutoFix {
+		t.Fatalf("expected partial install to report Installed=false & CanAutoFix=true, got %+v", repPartial)
+	}
+
+	// 9. Complete install (lamq.exe + all core site-packages + version.txt) reports Installed=true.
+	_ = os.WriteFile(p.venvLamqExePath(), []byte("stub"), 0o644)
+	for _, pkg := range []string{"torch", "transformers", "safetensors", "tokenizers", "huggingface_hub", "numpy", "PIL"} {
+		_ = os.MkdirAll(filepath.Join(p.sitePackagesDir(), pkg), 0o755)
+	}
+	_ = os.WriteFile(p.versionFilePath(), []byte("main"), 0o644)
 	rep2 := p.CheckEnv(context.Background())
 	if !rep2.Ready || !rep2.Installed {
 		t.Fatalf("expected Installed=true, got %+v", rep2)

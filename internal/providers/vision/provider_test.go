@@ -30,13 +30,25 @@ func TestVisionCheckEnvRoutesAndCacheManagement(t *testing.T) {
 		t.Fatalf("unexpected routes: %+v", routes)
 	}
 
-	// Simulate materialized script & venv
+	// Simulate partial install (script + venv python only) -> Installed=false & CanAutoFix=true
 	if err := p.ensureServerScript(); err != nil {
 		t.Fatalf("ensureServerScript failed: %v", err)
 	}
 	venvPy := p.venvPythonPath()
 	_ = os.MkdirAll(filepath.Dir(venvPy), 0o755)
 	_ = os.WriteFile(venvPy, []byte("stub"), 0o644)
+
+	repPartial := p.CheckEnv(context.Background())
+	if !repPartial.Ready || repPartial.Installed || !repPartial.CanAutoFix {
+		t.Fatalf("expected partial install Installed=false & CanAutoFix=true, got %+v", repPartial)
+	}
+
+	// Complete required site-packages + shim -> Installed=true
+	sp := p.sitePackagesDir()
+	for _, pkg := range []string{"fastapi", "uvicorn", "onnxruntime", "PIL", "numpy", "huggingface_hub", "tokenizers"} {
+		_ = os.MkdirAll(filepath.Join(sp, pkg), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(sp, "sitecustomize.py"), []byte("# shim\n"), 0o644)
 
 	rep2 := p.CheckEnv(context.Background())
 	if !rep2.Ready || !rep2.Installed {

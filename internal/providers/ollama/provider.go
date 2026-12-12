@@ -138,9 +138,49 @@ func (p *Provider) installMLXOverlay(ctx context.Context, destDir string, report
 	return nil
 }
 
+func (p *Provider) isPortableInstallComplete(bin string) bool {
+	if bin == "" {
+		return false
+	}
+	// External/system-installed Ollama manages its own runtime libraries.
+	cfg := p.getCfg()
+	if cfg == nil {
+		return true
+	}
+	portable := filepath.Join(cfg.Node.DataDir, "bin", "ollama", "ollama.exe")
+	if !strings.EqualFold(filepath.Clean(bin), filepath.Clean(portable)) {
+		return true
+	}
+	libDir := filepath.Join(filepath.Dir(bin), "lib", "ollama")
+	entries, err := os.ReadDir(libDir)
+	return err == nil && len(entries) > 0
+}
+
+func (p *Provider) verifyBinaryExecutable(ctx context.Context, bin string) error {
+	if bin == "" {
+		return fmt.Errorf("未找到 ollama.exe")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return process.RunCommandHidden(checkCtx, process.StartOptions{
+		Binary: bin,
+		Args:   []string{"--version"},
+		Dir:    filepath.Dir(bin),
+	}, nil)
+}
+
 func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
 	bin := p.resolveBinary()
 	if bin != "" {
+		if !p.isPortableInstallComplete(bin) {
+			return providers.EnvReport{
+				Ready:       true,
+				Installed:   false,
+				Detail:      "安装不完整，需要修复",
+				MissingHint: "便携版 Ollama 缺少 lib\\ollama 运行库，请点击一键修复",
+				CanAutoFix:  true,
+			}
+		}
 		detail := fmt.Sprintf("已就绪 · 仅 GGUF，点更新可补装 MLX (%s)", bin)
 		if p.hasMLXRuntime(bin) {
 			detail = fmt.Sprintf("已就绪 · 含 MLX-CUDA (%s)", bin)
@@ -161,13 +201,22 @@ func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
 }
 
 func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progress) error {
-	if p.resolveBinary() != "" {
+	if bin := p.resolveBinary(); bin != "" && p.isPortableInstallComplete(bin) {
 		if progress != nil {
 			progress <- providers.Progress{Stage: "done", Percent: 100, Message: "已检测到本地 Ollama，无需重复下载"}
 		}
 		return nil
 	}
+	return p.installPortable(ctx, progress)
+}
 
+// Reinstall downloads and extracts portable Ollama + MLX-CUDA cleanly while preserving models/ollama.
+func (p *Provider) Reinstall(ctx context.Context, progress chan<- providers.Progress) error {
+	_ = p.Stop(ctx)
+	return p.installPortable(ctx, progress)
+}
+
+func (p *Provider) installPortable(ctx context.Context, progress chan<- providers.Progress) error {
 	cfg := p.getCfg()
 	preset := cfg.Node.MirrorPreset
 	rawURL := ""
@@ -215,7 +264,16 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 		}
 	}
 
-	report("done", 100, "便携版 Ollama 安装完成")
+	portableExe := filepath.Join(destDir, "ollama.exe")
+	report("pulling", 98, "正在校验 Ollama 可执行文件与运行库完整性...")
+	if !p.isPortableInstallComplete(portableExe) {
+		return fmt.Errorf("安装完整性校验失败：缺少 ollama.exe 或 lib\\ollama 运行库")
+	}
+	if err := p.verifyBinaryExecutable(ctx, portableExe); err != nil {
+		return fmt.Errorf("安装完整性校验失败（ollama --version 执行异常）: %w", err)
+	}
+
+	report("done", 100, "便携版 Ollama 安装完成并校验通过")
 	return nil
 }
 

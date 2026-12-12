@@ -356,6 +356,7 @@ func isMetadataReadRequest(r *http.Request) bool {
 	}
 	p := strings.TrimRight(r.URL.Path, "/")
 	return p == "/v1/models" ||
+		p == "/v1/systemone/models" ||
 		strings.HasSuffix(p, "/health") ||
 		strings.HasSuffix(p, "/ping")
 }

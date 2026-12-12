@@ -151,10 +151,95 @@ func (p *Provider) ensureWindowsShim() error {
 	return os.WriteFile(filepath.Join(sitePkgs, "sitecustomize.py"), []byte(winSiteCustomizePy), 0o644)
 }
 
-func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
+func (p *Provider) sitePackagesDir() string {
+	return filepath.Join(p.engineDir(), ".venv", "Lib", "site-packages")
+}
+
+func (p *Provider) inspectRuntime() (complete bool, partial bool, missing []string) {
 	_, hasScript := os.Stat(filepath.Join(p.engineDir(), "server.py"))
 	_, hasVenv := os.Stat(p.venvPythonPath())
-	if hasScript == nil && hasVenv == nil {
+	sp := p.sitePackagesDir()
+	reqPkgs := []struct {
+		dir   string
+		label string
+	}{
+		{"fastapi", "fastapi"},
+		{"uvicorn", "uvicorn"},
+		{"onnxruntime", "onnxruntime"},
+		{"PIL", "pillow"},
+		{"numpy", "numpy"},
+		{"huggingface_hub", "huggingface_hub"},
+		{"tokenizers", "tokenizers"},
+	}
+	var missPkgs []string
+	for _, pkg := range reqPkgs {
+		if _, err := os.Stat(filepath.Join(sp, pkg.dir)); err != nil {
+			missPkgs = append(missPkgs, pkg.label)
+		}
+	}
+	_, hasShim := os.Stat(filepath.Join(sp, "sitecustomize.py"))
+
+	if hasScript == nil && hasVenv == nil && len(missPkgs) == 0 && hasShim == nil {
+		return true, false, nil
+	}
+	partial = hasScript == nil || hasVenv == nil
+	if p.resolveUV() == "" {
+		missing = append(missing, "uv")
+	}
+	if hasVenv != nil {
+		missing = append(missing, fmt.Sprintf("ONNX Python 环境 (%s)", p.extraName()))
+	}
+	if len(missPkgs) > 0 {
+		missing = append(missing, "核心依赖 ("+strings.Join(missPkgs, "/")+")")
+	}
+	if hasShim != nil {
+		missing = append(missing, "Windows CUDA 兼容层")
+	}
+	return false, partial, missing
+}
+
+func (p *Provider) verifyRuntimeImports(ctx context.Context) error {
+	var lastLine string
+	err := process.RunCommandHidden(ctx, process.StartOptions{
+		Binary: p.venvPythonPath(),
+		Args:   []string{"-c", "import fastapi, uvicorn, onnxruntime, PIL, numpy, huggingface_hub, tokenizers"},
+		Dir:    p.engineDir(),
+	}, func(line string) {
+		if strings.TrimSpace(line) != "" {
+			lastLine = strings.TrimSpace(line)
+		}
+	})
+	if err != nil {
+		if lastLine != "" {
+			return fmt.Errorf("%s (%w)", lastLine, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// Reinstall repairs or cleanly reinstalls Vision without deleting cached ONNX models.
+func (p *Provider) Reinstall(ctx context.Context, progress chan<- providers.Progress) error {
+	_ = p.Stop(ctx)
+	venvDir := filepath.Join(p.engineDir(), ".venv")
+	if _, err := os.Stat(p.venvPythonPath()); err == nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		checkErr := process.RunCommandHidden(checkCtx, process.StartOptions{
+			Binary: p.venvPythonPath(),
+			Args:   []string{"--version"},
+			Dir:    p.engineDir(),
+		}, nil)
+		cancel()
+		if checkErr != nil {
+			_ = os.RemoveAll(venvDir)
+		}
+	}
+	return p.Install(ctx, progress)
+}
+
+func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
+	complete, partial, missing := p.inspectRuntime()
+	if complete {
 		return providers.EnvReport{
 			Ready:      true,
 			Installed:  true,
@@ -162,18 +247,17 @@ func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
 			CanAutoFix: false,
 		}
 	}
-	var missing []string
-	if p.resolveUV() == "" {
-		missing = append(missing, "uv")
-	}
-	if hasVenv != nil {
-		missing = append(missing, fmt.Sprintf("ONNX Python 环境 (%s)", p.extraName()))
+	detail := "待安装"
+	hint := "待安装：" + strings.Join(missing, "、")
+	if partial {
+		detail = "安装不完整，需要修复"
+		hint = "上次安装可能中途退出，缺少：" + strings.Join(missing, "、")
 	}
 	return providers.EnvReport{
 		Ready:       true,
 		Installed:   false,
-		Detail:      "待安装",
-		MissingHint: "待安装：" + strings.Join(missing, "、"),
+		Detail:      detail,
+		MissingHint: hint,
 		CanAutoFix:  true,
 	}
 }
@@ -302,8 +386,12 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 	if err := p.ensureWindowsShim(); err != nil {
 		return fmt.Errorf("写入 Windows CUDA 兼容层失败: %w", err)
 	}
+	report("pulling", 98, "正在校验 Vision 核心依赖完整性...")
+	if err := p.verifyRuntimeImports(ctx); err != nil {
+		return fmt.Errorf("安装完整性校验失败（依赖缺失或损坏）: %w", err)
+	}
 
-	report("done", 100, fmt.Sprintf("Vision 引擎安装完成 (%s)", strings.ToUpper(extra)))
+	report("done", 100, fmt.Sprintf("Vision 引擎安装完成并校验通过 (%s)", strings.ToUpper(extra)))
 	return nil
 }
 
@@ -312,7 +400,11 @@ func (p *Provider) Start(ctx context.Context) error {
 		return nil
 	}
 	venvPy := p.venvPythonPath()
-	if _, err := os.Stat(venvPy); err != nil {
+	complete, partial, missing := p.inspectRuntime()
+	if !complete {
+		if partial {
+			return fmt.Errorf("Vision 运行环境未安装完整（缺少：%s），请前往「引擎」页点击「一键修复」或「重装/修复」", strings.Join(missing, "、"))
+		}
 		return fmt.Errorf("Vision 引擎尚未安装，请先点击安装")
 	}
 	if err := p.ensureServerScript(); err != nil {

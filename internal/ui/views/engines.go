@@ -366,11 +366,11 @@ func RenderEngines(mgr *core.Manager, st *EnginesState, post func(func()), nav *
 
 						// Footer Actions Row
 						ui.Row().Style(RowGap8, s.Width(s.Fill)).Children(func() {
-							// Instant CPU / GPU toggle on the System One decision card when bound to an Ollama model
+							// Instant CPU / GPU toggle on the System One decision card when bound to Ollama decision model(s)
 							if id == "decision" {
 								dc := mgr.Config().Providers.Decision
 								dMode := strings.ToLower(strings.TrimSpace(dc.Mode))
-								if (dMode == "ollama" || dMode == "auto") && strings.TrimSpace(dc.Model) != "" {
+								if (dMode == "ollama" || dMode == "auto") && len(dc.EffectiveModels()) > 0 {
 									nextForceCPU := !dc.ForceCPU
 									btnTxt := "切到 GPU"
 									btnIc := IconZap
@@ -471,17 +471,55 @@ func RenderEngines(mgr *core.Manager, st *EnginesState, post func(func()), nav *
 								}
 							}
 
+							// Repair / Reinstall button for all installed installable engines (preserves downloaded models)
+							if card.CanReinstall && card.Env.Installed {
+								provID := id
+								provName := card.Meta.Name
+								IconBtn(IconRefresh, "重装/修复", BtnGhost, func() {
+									st.setBusy(provID, true)
+									st.ActiveOpKey.Set("install:" + provID)
+									st.Progress.Set("正在校验并修复/重装 " + provName + "（已下载模型不受影响）...")
+									st.ProgressPct.Set(3)
+									go func() {
+										err := mgr.ReinstallProvider(context.Background(), provID)
+										post(func() {
+											st.setBusy(provID, false)
+											st.ActiveOpKey.Set("")
+											st.Progress.Set("")
+											if errors.Is(err, context.Canceled) {
+												nav.Toast(ToastWarning, "已取消重装/修复")
+											} else if err != nil {
+												fe := core.TranslateError(err)
+												nav.Toast(ToastError, "重装/修复失败", fe.Detail)
+											} else {
+												nav.Toast(ToastSuccess, provName+" 已修复并通过完整性校验")
+											}
+											RefreshEngines(mgr, st, post)
+										})
+									}()
+								}).Disabled(func() bool { return st.isBusy(provID) }).Tooltip("校验缺失依赖并修复或重装引擎，已下载模型不受影响")
+							}
+
 							ui.Spacer()
 
 							// Contextual Primary Action on the right
 							if !card.Env.Installed && card.Env.CanAutoFix {
-								IconBtn(IconDownload, "一键安装", BtnPrimary, func() {
+								installLabel := "一键安装"
+								if strings.Contains(card.Env.Detail, "不完整") {
+									installLabel = "一键修复"
+								}
+								IconBtn(IconDownload, installLabel, BtnPrimary, func() {
 									st.setBusy(id, true)
 									st.ActiveOpKey.Set("install:" + id)
-									st.Progress.Set("正在安装 " + card.Meta.Name + "...")
+									st.Progress.Set("正在安装/修复 " + card.Meta.Name + "...")
 									st.ProgressPct.Set(2)
 									go func() {
-										err := mgr.InstallProvider(context.Background(), id)
+										var err error
+										if strings.Contains(card.Env.Detail, "不完整") && card.CanReinstall {
+											err = mgr.ReinstallProvider(context.Background(), id)
+										} else {
+											err = mgr.InstallProvider(context.Background(), id)
+										}
 										post(func() {
 											st.setBusy(id, false)
 											st.ActiveOpKey.Set("")
@@ -492,7 +530,7 @@ func RenderEngines(mgr *core.Manager, st *EnginesState, post func(func()), nav *
 												fe := core.TranslateError(err)
 												nav.Toast(ToastError, fe.Title, fe.Detail)
 											} else {
-												nav.Toast(ToastSuccess, card.Meta.Name+" 安装完成")
+												nav.Toast(ToastSuccess, card.Meta.Name+" 安装完成并通过完整性校验")
 											}
 											RefreshEngines(mgr, st, post)
 										})

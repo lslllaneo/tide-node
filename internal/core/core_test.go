@@ -269,8 +269,38 @@ func TestOverviewSnapshotDecisionDeviceAndOnDemandBridge(t *testing.T) {
 	if err := mgr.ClearDecisionModel(); err != nil {
 		t.Fatalf("ClearDecisionModel failed: %v", err)
 	}
-	if mgr.Config().Providers.Decision.Model != "" || mgr.Config().Providers.Decision.Mode != "auto" {
-		t.Fatalf("expected decision model cleared, got %+v", mgr.Config().Providers.Decision)
+	if mgr.Config().Providers.Decision.Model != "" || len(mgr.Config().Providers.Decision.Models) != 0 || mgr.Config().Providers.Decision.Mode != "auto" {
+		t.Fatalf("expected decision models cleared, got %+v", mgr.Config().Providers.Decision)
+	}
+
+	// 3b. Multi-decision-model pool: add two models, switch default, verify Overview pills, remove default promotes next
+	if err := mgr.AddDecisionModel("pplx-decider-flash:latest", false); err != nil {
+		t.Fatalf("AddDecisionModel(1) failed: %v", err)
+	}
+	if err := mgr.AddDecisionModel("qwen3.5:0.8b", false); err != nil {
+		t.Fatalf("AddDecisionModel(2) failed: %v", err)
+	}
+	dcMulti := mgr.Config().Providers.Decision
+	if dcMulti.DefaultModel() != "pplx-decider-flash:latest" || len(dcMulti.EffectiveModels()) != 2 {
+		t.Fatalf("expected 2 decision models with pplx default, got %+v", dcMulti)
+	}
+	if err := mgr.SetDefaultDecisionModel("qwen3.5:0.8b"); err != nil {
+		t.Fatalf("SetDefaultDecisionModel failed: %v", err)
+	}
+	if mgr.Config().Providers.Decision.DefaultModel() != "qwen3.5:0.8b" {
+		t.Fatalf("expected qwen3.5:0.8b promoted to default, got %q", mgr.Config().Providers.Decision.DefaultModel())
+	}
+	snapMulti := mgr.OverviewSnapshot(context.Background())
+	for _, ep := range snapMulti.Endpoints {
+		if ep.ID == "decision" && len(ep.Models) != 2 {
+			t.Fatalf("expected 2 decision pills in OverviewSnapshot, got %+v", ep.Models)
+		}
+	}
+	if err := mgr.RemoveDecisionModel("qwen3.5:0.8b"); err != nil {
+		t.Fatalf("RemoveDecisionModel failed: %v", err)
+	}
+	if mgr.Config().Providers.Decision.DefaultModel() != "pplx-decider-flash:latest" || len(mgr.Config().Providers.Decision.EffectiveModels()) != 1 {
+		t.Fatalf("expected pplx promoted after removing qwen3.5:0.8b, got %+v", mgr.Config().Providers.Decision)
 	}
 
 	// 4. LLMModelBridge local listing, on-demand load & disabling unloads VRAM

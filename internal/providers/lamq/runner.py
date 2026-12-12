@@ -82,7 +82,19 @@ def _find_lamq_base_cmd() -> list[str]:
     return [sys.executable, "-m", "runtime_mlx.cli"]
 
 
-def _probe_serve_help(base_cmd: list[str]) -> str:
+def _build_child_env() -> dict[str, str]:
+    env = os.environ.copy()
+    src_dir = Path(__file__).resolve().parent / "src"
+    if src_dir.is_dir():
+        cur_pp = env.get("PYTHONPATH", "")
+        parts = [str(src_dir)]
+        if cur_pp:
+            parts.append(cur_pp)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _probe_serve_help(base_cmd: list[str], env: dict[str, str]) -> str:
     try:
         res = subprocess.run(
             [*base_cmd, "serve", "--help"],
@@ -90,6 +102,7 @@ def _probe_serve_help(base_cmd: list[str]) -> str:
             text=True,
             timeout=15,
             check=False,
+            env=env,
         )
         return (res.stdout or "") + "\n" + (res.stderr or "")
     except Exception:
@@ -109,8 +122,9 @@ def main() -> int:
     device = os.environ.get("LAMQ_DEVICE", "cuda").strip() or "cuda"
     router_mode = os.environ.get("LAMQ_ROUTER_MODE", "stock").strip()
 
+    child_env = _build_child_env()
     base_cmd = _find_lamq_base_cmd()
-    help_text = _probe_serve_help(base_cmd)
+    help_text = _probe_serve_help(base_cmd, child_env)
 
     cmd = [*base_cmd, "serve", model_path, "--port", port]
     if "--host" in help_text:
@@ -121,7 +135,7 @@ def main() -> int:
         cmd.extend(["--router-mode", router_mode])
 
     print(f"[lamq-runner] launching: {' '.join(cmd)}", flush=True)
-    proc = subprocess.Popen(cmd)
+    proc = subprocess.Popen(cmd, env=child_env)
     try:
         return proc.wait()
     except KeyboardInterrupt:

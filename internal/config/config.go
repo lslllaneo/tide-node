@@ -81,13 +81,87 @@ type ImmichMLConfig struct {
 }
 
 type DecisionConfig struct {
-	Enabled      bool   `yaml:"enabled"`
-	Device       string `yaml:"device"` // "cpu"
-	Mode         string `yaml:"mode"`   // "auto" | "ollama" | "builtin" | "external"
-	Model        string `yaml:"model"`  // Selected open-source Ollama model, e.g. "qwen3.5:0.8b"
-	ForceCPU     bool   `yaml:"force_cpu"`
-	InternalPort int    `yaml:"internal_port"`
-	BinaryPath   string `yaml:"binary_path,omitempty"`
+	Enabled      bool     `yaml:"enabled"`
+	Device       string   `yaml:"device"`           // "cpu"
+	Mode         string   `yaml:"mode"`             // "auto" | "ollama" | "builtin" | "external"
+	Model        string   `yaml:"model"`            // Default decision model when request omits "model"
+	Models       []string `yaml:"models,omitempty"` // All Ollama models assigned to System One (/v1/systemone)
+	ForceCPU     bool     `yaml:"force_cpu"`
+	InternalPort int      `yaml:"internal_port"`
+	BinaryPath   string   `yaml:"binary_path,omitempty"`
+}
+
+func decisionModelMatch(a, b string) bool {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	return strings.TrimSuffix(na, ":latest") == strings.TrimSuffix(nb, ":latest")
+}
+
+// EffectiveModels returns the deduplicated list of all models configured for System One,
+// with the default model (Model) placed first when set.
+func (d DecisionConfig) EffectiveModels() []string {
+	out := make([]string, 0, len(d.Models)+1)
+	appendUnique := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		for _, cur := range out {
+			if decisionModelMatch(cur, name) {
+				return
+			}
+		}
+		out = append(out, name)
+	}
+	appendUnique(d.Model)
+	for _, m := range d.Models {
+		appendUnique(m)
+	}
+	return out
+}
+
+// DefaultModel returns the primary decision model used when a /v1/systemone request omits "model".
+func (d DecisionConfig) DefaultModel() string {
+	if def := strings.TrimSpace(d.Model); def != "" {
+		return def
+	}
+	list := d.EffectiveModels()
+	if len(list) > 0 {
+		return list[0]
+	}
+	return ""
+}
+
+// HasModel reports whether name is included in System One's configured decision models.
+func (d DecisionConfig) HasModel(name string) bool {
+	for _, m := range d.EffectiveModels() {
+		if decisionModelMatch(m, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveModel resolves an incoming request's model field against configured decision models,
+// returning the canonical configured name if matched, the default model if empty, or the
+// caller's explicit model name otherwise.
+func (d DecisionConfig) ResolveModel(requested string) string {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return d.DefaultModel()
+	}
+	for _, m := range d.EffectiveModels() {
+		if decisionModelMatch(m, req) {
+			return m
+		}
+	}
+	return req
 }
 
 type VisionConfig struct {

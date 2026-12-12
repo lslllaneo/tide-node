@@ -264,3 +264,60 @@ func TestOllamaChatDoesNotSupportChatFallbackToSystemOne(t *testing.T) {
 		t.Fatalf("expected is_shot=false for noul=0.12, got %+v", resp.Answers)
 	}
 }
+
+func TestMultiDecisionModelsRoutingAndChoiceArrayCriteria(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Providers.Decision.Mode = "ollama"
+	cfg.Providers.Decision.Model = "pplx-decider-flash:latest"
+	cfg.Providers.Decision.Models = []string{"pplx-decider-flash:latest", "qwen3.5:0.8b"}
+	cfg.Providers.Decision.ForceCPU = false
+	cat, _ := config.LoadCatalog()
+
+	var seenModel string
+	var seenChoiceCrit any
+	p := New(func() *config.Config { return cfg }, cat, nil)
+	p.ollamaClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenModel, _ = body["model"].(string)
+			if r.URL.Path == "/v1/systemone" {
+				if qs, ok := body["questions"].(map[string]any); ok {
+					if q, ok := qs["kind"].(map[string]any); ok {
+						seenChoiceCrit = q["criteria"]
+					}
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"answers":{"kind":{"type":"choice","choice":"photo"}}}`)),
+				}, nil
+			}
+			// /api/chat path for qwen3.5:0.8b
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"message":{"content":"{\"kind\":\"photo\"}"}}`)),
+			}, nil
+		}),
+	}
+
+	// 1. Default model (omitting "model") uses pplx-decider-flash:latest AND normalizes array choice criteria to map.
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/systemone", strings.NewReader(`{"state":{"filename":"a.jpg"},"questions":{"kind":{"type":"choice","criteria":["photo","screenshot"]}}}`))
+	rec1 := httptest.NewRecorder()
+	p.handleSystemOne(rec1, req1)
+	if rec1.Code != http.StatusOK || seenModel != "pplx-decider-flash:latest" {
+		t.Fatalf("expected default model pplx-decider-flash:latest, got code=%d model=%q body=%s", rec1.Code, seenModel, rec1.Body.String())
+	}
+	if critMap, ok := seenChoiceCrit.(map[string]any); !ok || len(critMap) != 2 {
+		t.Fatalf("expected array choice criteria normalized to object map, got %#v", seenChoiceCrit)
+	}
+
+	// 2. Explicit second decision model routes to qwen3.5:0.8b.
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/systemone", strings.NewReader(`{"model":"qwen3.5:0.8b","state":{"filename":"a.jpg"},"questions":{"kind":{"type":"choice","choices":["photo","screenshot"]}}}`))
+	rec2 := httptest.NewRecorder()
+	p.handleSystemOne(rec2, req2)
+	if rec2.Code != http.StatusOK || seenModel != "qwen3.5:0.8b" {
+		t.Fatalf("expected secondary model qwen3.5:0.8b, got code=%d model=%q body=%s", rec2.Code, seenModel, rec2.Body.String())
+	}
+}

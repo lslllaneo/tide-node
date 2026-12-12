@@ -936,16 +936,20 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 									}).Style(s.Width(15), s.Height(15), s.TextColor(ColInkMuted))
 									ui.Column().Style(s.Gap(1), Grow1).Children(func() {
 										ui.Text("System One 决策模型（暴露至 POST /v1/systemone）").Style(H2)
-										ui.Text("专门服务结构化路由分类接口，与普通对话大模型独立管理；支持原生决策模型与 CPU/GPU 一键切换").Style(Faint)
+										ui.Text("支持同时配置多个决策模型：请求传 model 按名路由，不传则走「默认」模型；GET /v1/systemone/models 可查看列表").Style(Faint)
 									})
 									ui.Dynamic(func() {
 										dc := mgr.Config().Providers.Decision
-										if strings.TrimSpace(dc.Model) != "" {
-											if dc.ForceCPU {
-												Pill("CPU · 0 显存", PillAccent, true)
-											} else {
-												Pill("GPU 加速", PillGreen, true)
-											}
+										decModels := dc.EffectiveModels()
+										if len(decModels) > 0 {
+											ui.Row().Style(RowGap6).Children(func() {
+												Pill(fmt.Sprintf("%d 个模型", len(decModels)), PillNeutral, false)
+												if dc.ForceCPU {
+													Pill("CPU · 0 显存", PillAccent, true)
+												} else {
+													Pill("GPU 加速", PillGreen, true)
+												}
+											})
 										} else {
 											Pill("内置 CPU 规则", PillNeutral, false)
 										}
@@ -956,133 +960,176 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 								RowDivider()
 								ui.Dynamic(func() {
 									cfg := mgr.Config()
-									decModel := strings.TrimSpace(cfg.Providers.Decision.Model)
-									decForceCPU := cfg.Providers.Decision.ForceCPU
-									if decModel == "" {
+									dc := cfg.Providers.Decision
+									decModels := dc.EffectiveModels()
+									decDefault := dc.DefaultModel()
+									decForceCPU := dc.ForceCPU
+									if len(decModels) == 0 {
 										ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10), s.Align(s.Center)).Children(func() {
 											ui.Column().Style(s.Gap(2), Grow1).Children(func() {
 												ui.Row().Style(RowGap8).Children(func() {
 													ui.Text("builtin-systemone-cpu").Style(MonoSmall, s.FontWeight(s.Semibold))
 													Pill("内置规则 · CPU", PillGreen, true)
 												})
-												ui.Text("尚未绑定开源模型，当前由内置 Go 规则引擎响应 /v1/systemone（可在下方 Ollama 列表中点击「设为决策」）").Style(Faint)
+												ui.Text("尚未添加开源决策模型，当前由内置 Go 规则引擎响应 /v1/systemone（可在下方 Ollama 列表中点击「加入决策」，支持添加多个）").Style(Faint)
 											})
 										})
 										return
 									}
 
-									// Find matching ModelInfo from local Ollama models if installed.
-									var matched *providers.ModelInfo
-									for _, item := range st.LocalModels.Get() {
-										if strings.EqualFold(item.Name, decModel) {
-											cp := item
-											matched = &cp
-											break
-										}
-									}
-
-									ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10), s.Align(s.Center), s.Hover(s.Background(ColCardHover))).Children(func() {
-										ui.Column().Style(s.Gap(2), Grow1).Children(func() {
-											ui.Row().Style(RowGap8, s.Wrap(true)).Children(func() {
-												ui.Text(decModel).Style(MonoSmall, s.FontWeight(s.Semibold))
-												if matched != nil && matched.LoadedVRAM {
-													if matched.VRAMUsedMB > 0 {
-														Pill(fmt.Sprintf("GPU 运行中 · %.1fGB", float64(matched.VRAMUsedMB)/1024.0), PillGreen, true)
-													} else {
-														Pill("CPU 运行中", PillBlue, true)
-													}
-												} else {
-													Pill("已绑定 · 待命", PillGreen, false)
-												}
-												if decForceCPU {
-													Pill("执行设备：CPU", PillAccent, false)
-												} else {
-													Pill("执行设备：GPU", PillAccent, false)
-												}
-											})
-											sizeHint := "已配置"
-											if matched != nil {
-												sizeHint = "占用 " + formatModelSize(matched.SizeBytes)
-											}
-											ui.Text(fmt.Sprintf("%s · 调用路径 POST /v1/systemone（支持原生决策模型与 Chat 小模型）", sizeHint)).Style(Faint, s.SingleLine(true))
-										})
-
-										CopyBtn(IconCopy, "复制名", "复制决策模型名称", BtnSubtle, func() string { return decModel }, "已复制模型名 "+decModel)
-
-										if matched != nil && matched.LoadedVRAM {
-											IconBtn(IconStop, "卸载", BtnGhost, func() {
-												st.Busy.Set(true)
-												go func() {
-													err := mgr.UnloadModel(context.Background(), "ollama", decModel)
-													post(func() {
-														st.Busy.Set(false)
-														if err != nil {
-															nav.Toast(ToastError, "卸载失败", err.Error())
-														} else {
-															nav.Toast(ToastSuccess, "已卸载 "+decModel)
-														}
-														RefreshLocalModels(mgr, st, post)
-													})
-												}()
-											}).Disabled(st.Busy)
-										}
-
-										nextForceCPU := !decForceCPU
-										devBtnText := "切到 GPU"
+									// Shared System One execution device bar (applies to all decision models)
+									ui.Row().Style(s.Width(s.Fill), s.Padding(10, 18), s.Gap(8), s.Align(s.Center), s.Background(ColCardHover)).Children(func() {
+										devDesc := "当前执行设备：纯 CPU（0 显存，绕过 GPU 并发锁）"
+										nextForceCPU := false
+										devBtnText := "统一切到 GPU"
 										devBtnIcon := IconZap
 										if !decForceCPU {
-											devBtnText = "切回 CPU"
+											devDesc = "当前执行设备：GPU 加速（通过 Ollama 调度并遵守并发锁）"
+											nextForceCPU = true
+											devBtnText = "统一切回 CPU"
 											devBtnIcon = IconCpu
 										}
-										IconBtn(devBtnIcon, devBtnText, BtnSoftAccent, func() {
+										ui.Text(devDesc).Style(Faint, Grow1, s.SingleLine(true))
+										IconBtn(devBtnIcon, devBtnText, s.Of(BtnSoftAccent, s.Padding(4, 10), s.FontSize(11)), func() {
 											if err := mgr.SetDecisionDevice(nextForceCPU); err != nil {
 												nav.Toast(ToastError, "切换失败", err.Error())
 												return
 											}
 											if nextForceCPU {
-												nav.Toast(ToastSuccess, "决策模型已切回纯 CPU", decModel+"（0 显存占用）")
+												nav.Toast(ToastSuccess, "决策模型已切回纯 CPU", "0 显存占用，绕过 GPU 并发锁")
 											} else {
-												nav.Toast(ToastSuccess, "决策模型已切至 GPU", decModel+"（Ollama GPU 加速）")
+												nav.Toast(ToastSuccess, "决策模型已切至 GPU", "通过 Ollama GPU 加速")
 											}
 											RefreshLocalModels(mgr, st, post)
-										}).Tooltip("即时切换此决策模型在 CPU (0 显存) 或 GPU 上执行")
-
-										IconBtn(IconX, "取消决策", BtnGhost, func() {
-											if err := mgr.ClearDecisionModel(); err != nil {
-												nav.Toast(ToastError, "取消失败", err.Error())
-												return
-											}
-											nav.Toast(ToastInfo, "已取消决策模型绑定", "模型已移回下方 Ollama 列表，System One 恢复内置规则")
-											RefreshLocalModels(mgr, st, post)
-										}).Tooltip("取消绑定并移回普通 Ollama 模型列表")
-
-										if matched != nil {
-											delBytes := matched.SizeBytes
-											IconBtn(IconTrash, "删除", BtnDanger, func() {
-												st.PendingDel.Set(pendingDelete{
-													ProviderID: "ollama",
-													Name:       decModel,
-													SizeLabel:  formatModelSize(delBytes),
-													IsCache:    false,
-												})
-												st.ConfirmOpen.Set(true)
-											}).Disabled(st.Busy)
+										}).Tooltip("即时切换 System One 决策模型的执行设备（CPU / GPU）")
+										if len(decModels) > 1 {
+											IconBtn(IconX, "全部移出", s.Of(BtnGhost, s.Padding(4, 9), s.FontSize(11)), func() {
+												if err := mgr.ClearDecisionModel(); err != nil {
+													nav.Toast(ToastError, "清空失败", err.Error())
+													return
+												}
+												nav.Toast(ToastInfo, "已清空决策模型列表", "模型已移回下方 Ollama 列表，System One 恢复内置规则")
+												RefreshLocalModels(mgr, st, post)
+											}).Tooltip("将所有决策模型移回普通 Ollama 列表")
 										}
 									})
+
+									localList := st.LocalModels.Get()
+									for idx, dm := range decModels {
+										modelName := dm
+										isDefault := strings.EqualFold(modelName, decDefault) ||
+											strings.EqualFold(strings.TrimSuffix(modelName, ":latest"), strings.TrimSuffix(decDefault, ":latest"))
+
+										var matched *providers.ModelInfo
+										for _, item := range localList {
+											if strings.EqualFold(item.Name, modelName) ||
+												strings.EqualFold(strings.TrimSuffix(item.Name, ":latest"), strings.TrimSuffix(modelName, ":latest")) {
+												cp := item
+												matched = &cp
+												break
+											}
+										}
+
+										RowDivider()
+										_ = idx
+										ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10), s.Align(s.Center), s.Hover(s.Background(ColCardHover))).Children(func() {
+											ui.Column().Style(s.Gap(2), Grow1).Children(func() {
+												ui.Row().Style(RowGap8, s.Wrap(true)).Children(func() {
+													ui.Text(modelName).Style(MonoSmall, s.FontWeight(s.Semibold))
+													if isDefault {
+														Pill("默认", PillAccent, true)
+													} else {
+														Pill("备选", PillNeutral, false)
+													}
+													if matched != nil && matched.LoadedVRAM {
+														if matched.VRAMUsedMB > 0 {
+															Pill(fmt.Sprintf("GPU 运行中 · %.1fGB", float64(matched.VRAMUsedMB)/1024.0), PillGreen, true)
+														} else {
+															Pill("CPU 运行中", PillBlue, true)
+														}
+													} else {
+														Pill("已就绪 · 按需加载", PillGreen, false)
+													}
+												})
+												sizeHint := "已配置"
+												if matched != nil {
+													sizeHint = "占用 " + formatModelSize(matched.SizeBytes)
+												}
+												routeHint := fmt.Sprintf(`请求传 "model": "%s"`, modelName)
+												if isDefault {
+													routeHint = fmt.Sprintf(`默认响应 POST /v1/systemone（或显式传 "model": "%s"）`, modelName)
+												}
+												ui.Text(fmt.Sprintf("%s · %s", sizeHint, routeHint)).Style(Faint, s.SingleLine(true))
+											})
+
+											if !isDefault {
+												IconBtn(IconSparkles, "设为默认", BtnSoftAccent, func() {
+													if err := mgr.SetDefaultDecisionModel(modelName); err != nil {
+														nav.Toast(ToastError, "设置默认失败", err.Error())
+														return
+													}
+													nav.Toast(ToastSuccess, "已设为默认决策模型", modelName+" 将响应未指定 model 的请求")
+													RefreshLocalModels(mgr, st, post)
+												}).Tooltip("设为 /v1/systemone 未传 model 时的默认决策模型")
+											}
+
+											CopyBtn(IconCopy, "复制名", "复制决策模型名称", BtnSubtle, func() string { return modelName }, "已复制模型名 "+modelName)
+
+											if matched != nil && matched.LoadedVRAM {
+												IconBtn(IconStop, "卸载", BtnGhost, func() {
+													st.Busy.Set(true)
+													go func() {
+														err := mgr.UnloadModel(context.Background(), "ollama", modelName)
+														post(func() {
+															st.Busy.Set(false)
+															if err != nil {
+																nav.Toast(ToastError, "卸载失败", err.Error())
+															} else {
+																nav.Toast(ToastSuccess, "已卸载 "+modelName)
+															}
+															RefreshLocalModels(mgr, st, post)
+														})
+													}()
+												}).Disabled(st.Busy)
+											}
+
+											IconBtn(IconX, "移出决策", BtnGhost, func() {
+												if err := mgr.RemoveDecisionModel(modelName); err != nil {
+													nav.Toast(ToastError, "移出失败", err.Error())
+													return
+												}
+												nav.Toast(ToastInfo, "已移出决策模型组", modelName+" 已移回下方 Ollama 列表")
+												RefreshLocalModels(mgr, st, post)
+											}).Tooltip("从 System One 移出并放回普通 Ollama 模型列表")
+
+											if matched != nil {
+												delBytes := matched.SizeBytes
+												IconBtn(IconTrash, "删除", BtnDanger, func() {
+													st.PendingDel.Set(pendingDelete{
+														ProviderID: "ollama",
+														Name:       modelName,
+														SizeLabel:  formatModelSize(delBytes),
+														IsCache:    false,
+													})
+													st.ConfirmOpen.Set(true)
+												}).Disabled(st.Busy)
+											}
+										})
+									}
 								})
 							})
 						})
 
-						// Group 1: Regular Ollama LLMs (excludes the model currently assigned to System One above)
+						// Group 1: Regular Ollama LLMs (excludes models currently assigned to System One above)
 						filteredRegularOllama := ui.NewMemoFunc(func() []providers.ModelInfo {
-							decModel := strings.TrimSpace(mgr.Config().Providers.Decision.Model)
+							dc := mgr.Config().Providers.Decision
 							all := filteredLocal.Get()
-							if decModel == "" {
+							if len(dc.EffectiveModels()) == 0 {
 								return all
 							}
 							out := make([]providers.ModelInfo, 0, len(all))
 							for _, m := range all {
-								if strings.EqualFold(m.Name, decModel) {
+								if dc.HasModel(m.Name) {
 									continue
 								}
 								out = append(out, m)
@@ -1092,7 +1139,7 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 
 						renderCollapsibleGroup(
 							"Ollama 普通大模型（按开关开放至 POST /v1/*）",
-							"打开左侧开关即对外开放至 /v1/models（收到请求按需加载），关闭则隐藏并释放显存；点击「设为决策」可移入上方 System One 组",
+							"打开左侧开关即对外开放至 /v1/models（收到请求按需加载），关闭则隐藏并释放显存；点击「加入决策」可添加到上方 System One 组（支持多个）",
 							st.OpenOllama,
 							filteredRegularOllama,
 							func(items []providers.ModelInfo) {
@@ -1177,23 +1224,19 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 											}).Disabled(st.Busy)
 										}
 
-										IconBtn(IconCpu, "设为决策", BtnGhost, func() {
-											keepForceCPU := mgr.Config().Providers.Decision.ForceCPU
-											err := mgr.UpdateConfig(func(c *config.Config) {
-												c.Providers.Decision.Mode = "ollama"
-												c.Providers.Decision.Model = modelName
-											})
-											if err != nil {
-												nav.Toast(ToastError, "设置失败", err.Error())
+										IconBtn(IconCpu, "加入决策", BtnGhost, func() {
+											hadModels := len(mgr.Config().Providers.Decision.EffectiveModels()) > 0
+											if err := mgr.AddDecisionModel(modelName, false); err != nil {
+												nav.Toast(ToastError, "添加失败", err.Error())
 											} else {
-												devHint := "纯 CPU 推理，可随时切 GPU"
-												if !keepForceCPU {
-													devHint = "GPU 推理，可随时切 CPU"
+												hint := "已设为默认决策模型，可继续添加更多备选模型"
+												if hadModels {
+													hint = "已加入备选决策模型，可在上方设为默认或通过请求 model 参数调用"
 												}
-												nav.Toast(ToastSuccess, "已移入 System One 决策模型", modelName+"（"+devHint+"）")
+												nav.Toast(ToastSuccess, "已加入 System One 决策模型", modelName+"（"+hint+"）")
 												RefreshLocalModels(mgr, st, post)
 											}
-										})
+										}).Tooltip("加入 System One 决策模型组（支持同时配置多个）")
 										IconBtn(IconTrash, "删除", BtnDanger, func() {
 											st.PendingDel.Set(pendingDelete{
 												ProviderID: "ollama",

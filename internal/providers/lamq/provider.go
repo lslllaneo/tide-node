@@ -105,6 +105,141 @@ func (p *Provider) venvPythonPath() string {
 	return filepath.Join(p.engineDir(), ".venv", "Scripts", "python.exe")
 }
 
+func (p *Provider) venvLamqExePath() string {
+	return filepath.Join(p.engineDir(), ".venv", "Scripts", "lamq.exe")
+}
+
+func (p *Provider) sitePackagesDir() string {
+	return filepath.Join(p.engineDir(), ".venv", "Lib", "site-packages")
+}
+
+func (p *Provider) versionFilePath() string {
+	return filepath.Join(p.engineDir(), "version.txt")
+}
+
+func (p *Provider) hasInstalledTorch(dev string) bool {
+	sitePkgs := p.sitePackagesDir()
+	if _, err := os.Stat(filepath.Join(sitePkgs, "torch")); err != nil {
+		return false
+	}
+	if strings.ToLower(dev) != "cuda" {
+		return true
+	}
+	entries, err := os.ReadDir(sitePkgs)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := strings.ToLower(e.Name())
+		if strings.HasPrefix(name, "torch-") && strings.Contains(name, "+cu") && strings.HasSuffix(name, ".dist-info") {
+			return true
+		}
+	}
+	return false
+}
+
+// inspectRuntime verifies that LookAtMyQuant's source, venv, core Python deps,
+// editable `lamq` CLI package, and final completion marker are all present.
+func (p *Provider) inspectRuntime() (complete bool, partial bool, missing []string) {
+	_, hasRunner := os.Stat(filepath.Join(p.engineDir(), "runner.py"))
+	_, hasVenv := os.Stat(p.venvPythonPath())
+	_, hasSrc := os.Stat(filepath.Join(p.sourceDir(), "pyproject.toml"))
+	_, hasLamqExe := os.Stat(p.venvLamqExePath())
+	_, hasVersion := os.Stat(p.versionFilePath())
+
+	sitePkgs := p.sitePackagesDir()
+	requiredPkgs := []struct {
+		dir   string
+		label string
+	}{
+		{"torch", "PyTorch"},
+		{"transformers", "transformers"},
+		{"safetensors", "safetensors"},
+		{"tokenizers", "tokenizers"},
+		{"huggingface_hub", "huggingface_hub"},
+		{"numpy", "numpy"},
+		{"PIL", "pillow"},
+	}
+	var missingPkgs []string
+	for _, pkg := range requiredPkgs {
+		if _, err := os.Stat(filepath.Join(sitePkgs, pkg.dir)); err != nil {
+			missingPkgs = append(missingPkgs, pkg.label)
+		}
+	}
+
+	if hasRunner == nil && hasVenv == nil && hasSrc == nil &&
+		hasLamqExe == nil && hasVersion == nil && len(missingPkgs) == 0 {
+		return true, false, nil
+	}
+
+	partial = hasRunner == nil || hasVenv == nil || hasSrc == nil
+	if p.resolveUV() == "" {
+		missing = append(missing, "uv")
+	}
+	if hasSrc != nil {
+		missing = append(missing, "LookAtMyQuant 源码")
+	}
+	if hasVenv != nil {
+		missing = append(missing, fmt.Sprintf("Python %s (%s)", p.pythonVersion(), strings.ToUpper(p.deviceName())))
+	}
+	if len(missingPkgs) > 0 {
+		missing = append(missing, "核心依赖 ("+strings.Join(missingPkgs, "/")+")")
+	}
+	if hasLamqExe != nil || hasVersion != nil {
+		missing = append(missing, "LookAtMyQuant 运行时包 (lamq)")
+	}
+	return false, partial, missing
+}
+
+func (p *Provider) verifyRuntimeImports(ctx context.Context) error {
+	var lastLine string
+	err := process.RunCommandHidden(ctx, process.StartOptions{
+		Binary: p.venvPythonPath(),
+		Args: []string{
+			"-c",
+			"import torch, transformers, safetensors, tokenizers, huggingface_hub, numpy, PIL, runtime_mlx.cli, runtime_cuda",
+		},
+		Dir: p.engineDir(),
+	}, func(line string) {
+		if strings.TrimSpace(line) != "" {
+			lastLine = strings.TrimSpace(line)
+		}
+	})
+	if err != nil {
+		if lastLine != "" {
+			return fmt.Errorf("%s (%w)", lastLine, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// Reinstall repairs or cleanly reinstalls LookAtMyQuant without touching downloaded models.
+// If PyTorch in the existing venv is healthy, it is reused to avoid re-downloading 2.4 GiB.
+func (p *Provider) Reinstall(ctx context.Context, progress chan<- providers.Progress) error {
+	_ = p.Stop(ctx)
+	_ = os.Remove(p.versionFilePath())
+
+	// If existing venv python is broken or cannot import torch, wipe .venv for a clean rebuild.
+	venvDir := filepath.Join(p.engineDir(), ".venv")
+	if _, err := os.Stat(p.venvPythonPath()); err == nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		checkErr := process.RunCommandHidden(checkCtx, process.StartOptions{
+			Binary: p.venvPythonPath(),
+			Args:   []string{"-c", "import torch"},
+			Dir:    p.engineDir(),
+		}, nil)
+		cancel()
+		if checkErr != nil {
+			if p.onLog != nil {
+				p.onLog("检测到虚拟环境或 PyTorch 损坏，正在重建独立虚拟环境...")
+			}
+			_ = os.RemoveAll(venvDir)
+		}
+	}
+	return p.Install(ctx, progress)
+}
+
 func (p *Provider) portableUVPath() string {
 	cfg := p.getCfg()
 	return filepath.Join(cfg.Node.DataDir, "bin", "uv", "uv.exe")
@@ -209,11 +344,8 @@ func (p *Provider) ensureWindowsShim() error {
 }
 
 func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
-	_, hasRunner := os.Stat(filepath.Join(p.engineDir(), "runner.py"))
-	_, hasVenv := os.Stat(p.venvPythonPath())
-	_, hasSrc := os.Stat(filepath.Join(p.sourceDir(), "pyproject.toml"))
-
-	if hasRunner == nil && hasVenv == nil && hasSrc == nil {
+	complete, partial, missing := p.inspectRuntime()
+	if complete {
 		return providers.EnvReport{
 			Ready:      true,
 			Installed:  true,
@@ -222,21 +354,17 @@ func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
 		}
 	}
 
-	var missing []string
-	if p.resolveUV() == "" {
-		missing = append(missing, "uv")
-	}
-	if hasSrc != nil {
-		missing = append(missing, "LookAtMyQuant 源码")
-	}
-	if hasVenv != nil {
-		missing = append(missing, fmt.Sprintf("Python %s (%s)", p.pythonVersion(), strings.ToUpper(p.deviceName())))
+	detail := "待安装"
+	hint := "待安装：" + strings.Join(missing, "、")
+	if partial {
+		detail = "安装不完整，需要修复"
+		hint = "上次安装可能中途退出，缺少：" + strings.Join(missing, "、")
 	}
 	return providers.EnvReport{
 		Ready:       true,
 		Installed:   false,
-		Detail:      "待安装",
-		MissingHint: "待安装：" + strings.Join(missing, "、"),
+		Detail:      detail,
+		MissingHint: hint,
 		CanAutoFix:  true,
 	}
 }
@@ -274,6 +402,9 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 			p.onLog(msg)
 		}
 	}
+
+	// Clear completion marker before starting so an interrupted install is never reported as ready.
+	_ = os.Remove(p.versionFilePath())
 
 	uvBin := p.resolveUV()
 	if uvBin == "" {
@@ -368,7 +499,9 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 	}
 
 	dev := strings.ToLower(p.deviceName())
-	if dev == "cuda" {
+	if p.hasInstalledTorch(dev) {
+		report("pulling", 74, fmt.Sprintf("检测到已安装 PyTorch (%s)，跳过重复下载...", strings.ToUpper(dev)))
+	} else if dev == "cuda" {
 		report("pulling", 50, "正在安装 PyTorch CUDA 12.4 运行时（体积较大，请耐心等待）...")
 		torchArgs := []string{
 			"pip", "install", "--python", p.venvPythonPath(),
@@ -403,15 +536,14 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 	}
 
 	// Core runtime dependencies + LookAtMyQuant package itself.
+	// Note: PyTorch cu124 wheels on Windows already bundle cublas64_12/cudart64_12 under torch/lib.
 	corePkgs := []string{
 		"huggingface_hub",
 		"safetensors",
 		"tokenizers",
 		"transformers",
 		"numpy",
-	}
-	if dev == "cuda" {
-		corePkgs = append(corePkgs, "nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12")
+		"pillow",
 	}
 
 	report("pulling", 76, "正在安装 HuggingFace 与核心推理依赖...")
@@ -459,8 +591,16 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 		return fmt.Errorf("写入 Windows CUDA/pread 兼容层失败: %w", err)
 	}
 
-	_ = os.WriteFile(filepath.Join(engDir, "version.txt"), []byte("main"), 0o644)
-	report("done", 100, fmt.Sprintf("LookAtMyQuant 引擎安装完成 (%s)", strings.ToUpper(dev)))
+	report("pulling", 98, "正在校验 LookAtMyQuant 核心依赖完整性...")
+	if err := p.verifyRuntimeImports(ctx); err != nil {
+		return fmt.Errorf("安装完整性校验失败（依赖缺失或损坏）: %w", err)
+	}
+	if _, err := os.Stat(p.venvLamqExePath()); err != nil {
+		return fmt.Errorf("安装完整性校验失败：未生成 lamq.exe 入口程序")
+	}
+
+	_ = os.WriteFile(p.versionFilePath(), []byte("main"), 0o644)
+	report("done", 100, fmt.Sprintf("LookAtMyQuant 引擎安装完成并校验通过 (%s)", strings.ToUpper(dev)))
 	return nil
 }
 
@@ -571,8 +711,12 @@ func (p *Provider) resolveLocalModel(modelID string) (string, string, bool) {
 
 func (p *Provider) startWithRepoLocked(ctx context.Context, repoID, localDir string) error {
 	venvPy := p.venvPythonPath()
-	if _, err := os.Stat(venvPy); err != nil {
-		return fmt.Errorf("LookAtMyQuant 引擎尚未安装，请先在引擎页点击一键安装")
+	complete, partial, missing := p.inspectRuntime()
+	if !complete {
+		if partial {
+			return fmt.Errorf("LookAtMyQuant 运行环境未安装完整（缺少：%s），请前往「引擎」页点击「一键安装」补齐依赖", strings.Join(missing, "、"))
+		}
+		return fmt.Errorf("LookAtMyQuant 引擎尚未安装，请先在「引擎」页点击「一键安装」")
 	}
 	if err := p.ensureRunnerScript(); err != nil {
 		return err
@@ -1108,9 +1252,16 @@ import sys
 
 if sys.platform == "win32":
     _site = os.path.dirname(__file__)
+    _bin_dirs = []
+    _torch_lib = os.path.join(_site, "torch", "lib")
+    if os.path.isdir(_torch_lib):
+        _bin_dirs.append(_torch_lib)
+        try:
+            os.add_dll_directory(_torch_lib)
+        except Exception:
+            pass
     _nvidia_root = os.path.join(_site, "nvidia")
     if os.path.isdir(_nvidia_root):
-        _bin_dirs = []
         for _pkg in os.listdir(_nvidia_root):
             _b = os.path.join(_nvidia_root, _pkg, "bin")
             if os.path.isdir(_b):
@@ -1119,8 +1270,8 @@ if sys.platform == "win32":
                     os.add_dll_directory(_b)
                 except Exception:
                     pass
-        if _bin_dirs:
-            os.environ["PATH"] = os.pathsep.join(_bin_dirs) + os.pathsep + os.environ.get("PATH", "")
+    if _bin_dirs:
+        os.environ["PATH"] = os.pathsep.join(_bin_dirs) + os.pathsep + os.environ.get("PATH", "")
 
     if not hasattr(os, "pread"):
         import ctypes

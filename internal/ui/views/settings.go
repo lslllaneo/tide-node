@@ -835,7 +835,11 @@ func SaveSettings(mgr *core.Manager, st *SettingsState, nav *NavActions) {
 		c.Providers.Whisper.Extra = st.WhisperExtra.Peek()
 		c.Providers.Whisper.Model = strings.TrimSpace(st.WhisperModel.Peek())
 		c.Providers.Decision.Mode = st.DecisionMode.Peek()
-		c.Providers.Decision.Model = strings.TrimSpace(st.DecisionModel.Peek())
+		newDef := strings.TrimSpace(st.DecisionModel.Peek())
+		c.Providers.Decision.Model = newDef
+		if newDef != "" && !c.Providers.Decision.HasModel(newDef) {
+			c.Providers.Decision.Models = append([]string{newDef}, c.Providers.Decision.Models...)
+		}
 		c.Gateway.ListenAddr = nextListen
 		c.Gateway.AllowedCIDRs = cidrs
 		c.Gateway.BearerToken = strings.TrimSpace(st.BearerToken.Peek())

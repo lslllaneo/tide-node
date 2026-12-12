@@ -219,16 +219,96 @@ func (p *Provider) sourceZipURLForVersion(preset, version string) string {
 	return base
 }
 
-func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
+func (p *Provider) sitePackagesDir() string {
+	return filepath.Join(p.sourceDir(), ".venv", "Lib", "site-packages")
+}
+
+// inspectRuntime verifies Immich ML's source, venv, core runtime packages, and Windows shims.
+func (p *Provider) inspectRuntime() (complete bool, partial bool, missing []string) {
 	srcDir := p.sourceDir()
-	pyproject := filepath.Join(srcDir, "pyproject.toml")
-	venvPy := p.venvPythonPath()
+	_, hasPyproject := os.Stat(filepath.Join(srcDir, "pyproject.toml"))
+	_, hasPkgDir := os.Stat(filepath.Join(srcDir, "immich_ml"))
+	_, hasVenv := os.Stat(p.venvPythonPath())
 
-	_, hasPyproject := os.Stat(pyproject)
-	_, hasVenv := os.Stat(venvPy)
-	uvBin := p.resolveUV()
+	sp := p.sitePackagesDir()
+	_, hasUvicorn := os.Stat(filepath.Join(sp, "uvicorn"))
+	_, hasORT := os.Stat(filepath.Join(sp, "onnxruntime"))
+	_, hasShim := os.Stat(filepath.Join(sp, "sitecustomize.py"))
+	_, hasFcntl := os.Stat(filepath.Join(sp, "fcntl.py"))
 
-	if hasPyproject == nil && hasVenv == nil {
+	if hasPyproject == nil && hasPkgDir == nil && hasVenv == nil &&
+		hasUvicorn == nil && hasORT == nil && hasShim == nil && hasFcntl == nil {
+		return true, false, nil
+	}
+
+	partial = hasPyproject == nil || hasVenv == nil || hasPkgDir == nil
+	if p.resolveUV() == "" {
+		missing = append(missing, "uv")
+	}
+	if hasPyproject != nil || hasPkgDir != nil {
+		missing = append(missing, "Immich ML 源码")
+	}
+	if hasVenv != nil {
+		missing = append(missing, fmt.Sprintf("Python (%s)", p.extraName()))
+	}
+	var missPkgs []string
+	if hasUvicorn != nil {
+		missPkgs = append(missPkgs, "uvicorn")
+	}
+	if hasORT != nil {
+		missPkgs = append(missPkgs, "onnxruntime")
+	}
+	if len(missPkgs) > 0 {
+		missing = append(missing, "核心依赖 ("+strings.Join(missPkgs, "/")+")")
+	}
+	if hasShim != nil || hasFcntl != nil {
+		missing = append(missing, "Windows 兼容层")
+	}
+	return false, partial, missing
+}
+
+func (p *Provider) verifyRuntimeImports(ctx context.Context) error {
+	var lastLine string
+	err := process.RunCommandHidden(ctx, process.StartOptions{
+		Binary: p.venvPythonPath(),
+		Args:   []string{"-c", "import uvicorn, onnxruntime, immich_ml"},
+		Dir:    p.sourceDir(),
+	}, func(line string) {
+		if strings.TrimSpace(line) != "" {
+			lastLine = strings.TrimSpace(line)
+		}
+	})
+	if err != nil {
+		if lastLine != "" {
+			return fmt.Errorf("%s (%w)", lastLine, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// Reinstall repairs or cleanly reinstalls Immich ML while preserving cached models under models/immich-ml.
+func (p *Provider) Reinstall(ctx context.Context, progress chan<- providers.Progress) error {
+	_ = p.Stop(ctx)
+	venvDir := filepath.Join(p.sourceDir(), ".venv")
+	if _, err := os.Stat(p.venvPythonPath()); err == nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		checkErr := process.RunCommandHidden(checkCtx, process.StartOptions{
+			Binary: p.venvPythonPath(),
+			Args:   []string{"--version"},
+			Dir:    p.sourceDir(),
+		}, nil)
+		cancel()
+		if checkErr != nil {
+			_ = os.RemoveAll(venvDir)
+		}
+	}
+	return p.Install(ctx, progress)
+}
+
+func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
+	complete, partial, missing := p.inspectRuntime()
+	if complete {
 		return providers.EnvReport{
 			Ready:      true,
 			Installed:  true,
@@ -237,22 +317,17 @@ func (p *Provider) CheckEnv(ctx context.Context) providers.EnvReport {
 		}
 	}
 
-	var missing []string
-	if uvBin == "" {
-		missing = append(missing, "uv")
+	detail := "待安装"
+	hint := "待安装：" + strings.Join(missing, "、")
+	if partial {
+		detail = "安装不完整，需要修复"
+		hint = "上次安装可能中途退出，缺少：" + strings.Join(missing, "、")
 	}
-	if hasPyproject != nil {
-		missing = append(missing, "Immich ML")
-	}
-	if hasVenv != nil {
-		missing = append(missing, fmt.Sprintf("Python (%s)", p.extraName()))
-	}
-
 	return providers.EnvReport{
 		Ready:       true,
 		Installed:   false,
-		Detail:      "待安装",
-		MissingHint: "待安装：" + strings.Join(missing, "、"),
+		Detail:      detail,
+		MissingHint: hint,
 		CanAutoFix:  true,
 	}
 }
@@ -363,8 +438,12 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 	if err := p.ensureWindowsShims(); err != nil {
 		return fmt.Errorf("写入 Windows 兼容层失败: %w", err)
 	}
+	report("pulling", 98, "正在校验 Immich ML 核心依赖完整性...")
+	if err := p.verifyRuntimeImports(ctx); err != nil {
+		return fmt.Errorf("安装完整性校验失败（依赖缺失或损坏）: %w", err)
+	}
 
-	report("done", 100, "Immich ML 纯 Windows 原生环境安装完成！")
+	report("done", 100, "Immich ML 纯 Windows 原生环境安装完成并校验通过！")
 	return nil
 }
 
@@ -385,8 +464,12 @@ func (p *Provider) Start(ctx context.Context) error {
 		return nil
 	}
 	venvPy := p.venvPythonPath()
-	if _, err := os.Stat(venvPy); err != nil {
-		return fmt.Errorf("Immich ML 原生虚拟环境尚未安装，请先点击“一键安装 / 拉取”")
+	complete, partial, missing := p.inspectRuntime()
+	if !complete {
+		if partial {
+			return fmt.Errorf("Immich ML 运行环境未安装完整（缺少：%s），请前往「引擎」页点击「一键修复」或「重装/修复」", strings.Join(missing, "、"))
+		}
+		return fmt.Errorf("Immich ML 原生虚拟环境尚未安装，请先点击“一键安装”")
 	}
 
 	cfg := p.getCfg()
@@ -580,6 +663,10 @@ func (p *Provider) Upgrade(ctx context.Context, targetVersion string, progress c
 	}
 	if err := p.ensureWindowsShims(); err != nil {
 		return fmt.Errorf("更新 Windows 兼容层失败: %w", err)
+	}
+	report("pulling", 98, "正在校验 Immich ML 核心依赖完整性...")
+	if err := p.verifyRuntimeImports(ctx); err != nil {
+		return fmt.Errorf("升级后依赖校验失败: %w", err)
 	}
 
 	report("done", 100, fmt.Sprintf("Immich ML 已切换至 %s", ver))

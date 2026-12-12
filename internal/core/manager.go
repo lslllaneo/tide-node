@@ -57,15 +57,16 @@ type HealthResponse struct {
 
 // ProviderStatusCard is a UI-friendly snapshot of a single provider.
 type ProviderStatusCard struct {
-	Meta       providers.ProviderMeta
-	Enabled    bool
-	Env        providers.EnvReport
-	Health     providers.HealthStatus
-	Version    string
-	HasModels  bool
-	CanUpgrade bool
-	PublicPath string // Exposed LAN gateway path, e.g. "/v1/*", "/v1/systemone"
-	ModelCount int    // Number of locally installed models or caches
+	Meta         providers.ProviderMeta
+	Enabled      bool
+	Env          providers.EnvReport
+	Health       providers.HealthStatus
+	Version      string
+	HasModels    bool
+	CanUpgrade   bool
+	CanReinstall bool
+	PublicPath   string // Exposed LAN gateway path, e.g. "/v1/*", "/v1/systemone"
+	ModelCount   int    // Number of locally installed models or caches
 }
 
 // ActiveModelEntry represents a model currently resident in GPU VRAM or system RAM.
@@ -504,15 +505,86 @@ func (m *Manager) SetDecisionDevice(forceCPU bool) error {
 	return nil
 }
 
-// ClearDecisionModel unbinds any Ollama model from System One and returns to built-in CPU heuristics.
+// AddDecisionModel adds an Ollama model to System One's decision model pool.
+// If setDefault is true or no default model exists yet, it also becomes the default decision model.
+func (m *Manager) AddDecisionModel(modelID string, setDefault bool) error {
+	name := strings.TrimSpace(modelID)
+	if name == "" {
+		return fmt.Errorf("模型名称不能为空")
+	}
+	if err := m.UpdateConfig(func(c *config.Config) {
+		existing := c.Providers.Decision.EffectiveModels()
+		found := false
+		for i, cur := range existing {
+			if modelIDMatches(cur, name) {
+				existing[i] = name
+				found = true
+				break
+			}
+		}
+		if !found {
+			existing = append(existing, name)
+		}
+		c.Providers.Decision.Models = existing
+		c.Providers.Decision.Mode = "ollama"
+		if setDefault || strings.TrimSpace(c.Providers.Decision.Model) == "" {
+			c.Providers.Decision.Model = name
+		}
+	}); err != nil {
+		return err
+	}
+	m.Log(LogInfo, "decision", fmt.Sprintf("已加入 System One 决策模型: %s", name))
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: "decision"})
+	return nil
+}
+
+// SetDefaultDecisionModel designates an Ollama model as the default System One model
+// (used when /v1/systemone requests omit the "model" field) and ensures it is in the pool.
+func (m *Manager) SetDefaultDecisionModel(modelID string) error {
+	return m.AddDecisionModel(modelID, true)
+}
+
+// RemoveDecisionModel removes a single model from System One's decision pool.
+// If it was the default, the next remaining decision model is promoted; if none remain,
+// System One cleanly falls back to built-in CPU rules.
+func (m *Manager) RemoveDecisionModel(modelID string) error {
+	name := strings.TrimSpace(modelID)
+	if name == "" {
+		return nil
+	}
+	if err := m.UpdateConfig(func(c *config.Config) {
+		existing := c.Providers.Decision.EffectiveModels()
+		next := make([]string, 0, len(existing))
+		for _, cur := range existing {
+			if !modelIDMatches(cur, name) {
+				next = append(next, cur)
+			}
+		}
+		c.Providers.Decision.Models = next
+		if len(next) == 0 {
+			c.Providers.Decision.Model = ""
+			c.Providers.Decision.Mode = "auto"
+		} else if modelIDMatches(c.Providers.Decision.Model, name) || strings.TrimSpace(c.Providers.Decision.Model) == "" {
+			c.Providers.Decision.Model = next[0]
+		}
+	}); err != nil {
+		return err
+	}
+	m.Log(LogInfo, "decision", fmt.Sprintf("已移出 System One 决策模型: %s", name))
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: "decision"})
+	return nil
+}
+
+// ClearDecisionModel unbinds all Ollama models from System One and returns to built-in CPU heuristics.
 func (m *Manager) ClearDecisionModel() error {
 	if err := m.UpdateConfig(func(c *config.Config) {
 		c.Providers.Decision.Model = ""
+		c.Providers.Decision.Models = nil
 		c.Providers.Decision.Mode = "auto"
 	}); err != nil {
 		return err
 	}
-	m.Log(LogInfo, "decision", "已取消 System One 决策模型绑定，切回内置 CPU 规则引擎")
+	m.Log(LogInfo, "decision", "已清空 System One 决策模型绑定，切回内置 CPU 规则引擎")
 	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: "decision"})
 	return nil
 }
@@ -964,6 +1036,59 @@ func (m *Manager) InstallProvider(ctx context.Context, id string) error {
 	return nil
 }
 
+// ReinstallProvider repairs missing dependencies or cleanly reinstalls an engine without deleting
+// downloaded user models or model caches. If the engine was running beforehand, it is restarted.
+func (m *Manager) ReinstallProvider(ctx context.Context, id string) error {
+	p, ok := m.registry.Get(id)
+	if !ok {
+		return fmt.Errorf("未找到引擎插件: %s", id)
+	}
+	opCtx, done := m.registerOp("install:"+id, ctx)
+	defer done()
+
+	wasRunning := p.Health(ctx).Online
+	_ = p.Stop(ctx)
+
+	ch := make(chan providers.Progress, 16)
+	var progWG sync.WaitGroup
+	progWG.Add(1)
+	go func() {
+		defer progWG.Done()
+		for prog := range ch {
+			prog.ProviderID = id
+			prog.Kind = "engine"
+			m.bus.Publish(Event{Type: EventProgress, Provider: id, Progress: &prog})
+		}
+	}()
+
+	var err error
+	if rp, ok := p.(providers.Reinstaller); ok {
+		err = rp.Reinstall(opCtx, ch)
+	} else {
+		err = p.Install(opCtx, ch)
+	}
+	close(ch)
+	progWG.Wait()
+	m.bus.Publish(Event{Type: EventProgress, Provider: id, Progress: &providers.Progress{ProviderID: id, Kind: "engine", Stage: "done"}})
+
+	if err != nil {
+		if opCtx.Err() == context.Canceled {
+			m.Log(LogWarn, id, "重装/修复已由用户取消")
+			return context.Canceled
+		}
+		m.Log(LogError, id, fmt.Sprintf("重装/修复失败: %v", err))
+		return err
+	}
+	m.Log(LogInfo, id, "引擎重装/修复完成并通过完整性校验")
+	if wasRunning && m.IsProviderEnabled(id) {
+		if startErr := p.Start(ctx); startErr != nil {
+			m.Log(LogWarn, id, fmt.Sprintf("重装后自动启动警告: %v", startErr))
+		}
+	}
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: id})
+	return nil
+}
+
 func (m *Manager) StartProvider(ctx context.Context, id string) error {
 	p, ok := m.registry.Get(id)
 	if !ok {
@@ -1166,9 +1291,13 @@ func (m *Manager) DeleteModel(ctx context.Context, providerID, modelID string) e
 			switch providerID {
 			case "ollama":
 				c.Providers.Ollama.ExposedModels = filterOut(c.Providers.Ollama.ExposedModels)
-				if modelIDMatches(c.Providers.Decision.Model, modelID) {
+				remDec := filterOut(c.Providers.Decision.EffectiveModels())
+				c.Providers.Decision.Models = remDec
+				if len(remDec) == 0 {
 					c.Providers.Decision.Model = ""
 					c.Providers.Decision.Mode = "auto"
+				} else if modelIDMatches(c.Providers.Decision.Model, modelID) {
+					c.Providers.Decision.Model = remDec[0]
 				}
 			case "lamq":
 				c.Providers.LAMQ.ExposedModels = filterOut(c.Providers.LAMQ.ExposedModels)
@@ -1342,6 +1471,7 @@ func (m *Manager) ProviderCards(ctx context.Context) []ProviderStatusCard {
 			}
 
 			vp, canUpgrade := prov.(providers.VersionedProvider)
+			_, canReinstall := prov.(providers.Reinstaller)
 			ver := health.Version
 			if ver == "" && canUpgrade {
 				vCtx, cancelV := context.WithTimeout(ctx, 1200*time.Millisecond)
@@ -1349,15 +1479,16 @@ func (m *Manager) ProviderCards(ctx context.Context) []ProviderStatusCard {
 				cancelV()
 			}
 			cards[idx] = ProviderStatusCard{
-				Meta:       meta,
-				Enabled:    m.IsProviderEnabled(meta.ID),
-				Env:        env,
-				Health:     health,
-				Version:    ver,
-				HasModels:  hasModels,
-				CanUpgrade: canUpgrade,
-				PublicPath: publicPathForProvider(meta.ID),
-				ModelCount: modelCount,
+				Meta:         meta,
+				Enabled:      m.IsProviderEnabled(meta.ID),
+				Env:          env,
+				Health:       health,
+				Version:      ver,
+				HasModels:    hasModels,
+				CanUpgrade:   canUpgrade,
+				CanReinstall: canReinstall,
+				PublicPath:   publicPathForProvider(meta.ID),
+				ModelCount:   modelCount,
 			}
 		}(i, p)
 	}
@@ -1588,8 +1719,9 @@ func (m *Manager) buildEndpoints(
 	// 2. System One Decision endpoint
 	decCfg := cfg.Providers.Decision
 	decMode := strings.ToLower(strings.TrimSpace(decCfg.Mode))
-	decModel := strings.TrimSpace(decCfg.Model)
-	decUsesOllama := decMode == "ollama" || (decMode == "auto" && decModel != "")
+	decModels := decCfg.EffectiveModels()
+	decDefault := decCfg.DefaultModel()
+	decUsesOllama := decMode == "ollama" || (decMode == "auto" && len(decModels) > 0)
 	decGPU := decUsesOllama && !decCfg.ForceCPU
 	decDevLabel := "CPU · 0 显存"
 	if decGPU {
@@ -1597,30 +1729,40 @@ func (m *Manager) buildEndpoints(
 	}
 	var decBackends []string
 	var decPills []ExposedModelPill
-	if decUsesOllama && decModel != "" {
-		decBackends = append(decBackends, fmt.Sprintf("Ollama 决策模型 · %s", decDevLabel))
-		running := false
-		var vram uint64
-		for _, om := range ollamaModels {
-			if strings.EqualFold(om.Name, decModel) && om.LoadedVRAM {
-				running = true
-				vram = om.VRAMUsedMB
-				break
-			}
+	if decUsesOllama && len(decModels) > 0 {
+		if len(decModels) > 1 {
+			decBackends = append(decBackends, fmt.Sprintf("Ollama 决策模型 (%d 个) · %s", len(decModels), decDevLabel))
+		} else {
+			decBackends = append(decBackends, fmt.Sprintf("Ollama 决策模型 · %s", decDevLabel))
 		}
 		dev := "CPU"
 		if decGPU {
 			dev = "GPU"
 		}
-		decPills = append(decPills, ExposedModelPill{
-			ID:           decModel,
-			ProviderID:   "decision",
-			ProviderName: "System One",
-			Running:      running,
-			Device:       dev,
-			VRAMUsedMB:   vram,
-			RoleHint:     "决策模型",
-		})
+		for _, dm := range decModels {
+			running := false
+			var vram uint64
+			for _, om := range ollamaModels {
+				if modelIDMatches(om.Name, dm) && om.LoadedVRAM {
+					running = true
+					vram = om.VRAMUsedMB
+					break
+				}
+			}
+			roleHint := "备选决策"
+			if modelIDMatches(dm, decDefault) {
+				roleHint = "默认决策"
+			}
+			decPills = append(decPills, ExposedModelPill{
+				ID:           dm,
+				ProviderID:   "decision",
+				ProviderName: "System One",
+				Running:      running,
+				Device:       dev,
+				VRAMUsedMB:   vram,
+				RoleHint:     roleHint,
+			})
+		}
 	} else if decMode == "external" {
 		decBackends = append(decBackends, "外部二进制引擎 · CPU")
 	} else {
@@ -1639,7 +1781,7 @@ func (m *Manager) buildEndpoints(
 		if !live {
 			decStatus, decStatusText = "ready", "已启用"
 		} else if cardOnline("decision") {
-			if decUsesOllama && decModel != "" && !cardOnline("ollama") {
+			if decUsesOllama && len(decModels) > 0 && !cardOnline("ollama") {
 				decStatus, decStatusText = "warning", "依赖的 Ollama 未启动"
 			} else if decGPU {
 				decStatus, decStatusText = "ready", "在线 · GPU 模式"
@@ -1696,7 +1838,7 @@ func (m *Manager) buildEndpoints(
 			Backends:             decBackends,
 			Models:               decPills,
 			DecisionGPU:          decGPU,
-			DecisionCanToggleGPU: decUsesOllama && decModel != "",
+			DecisionCanToggleGPU: decUsesOllama && len(decModels) > 0,
 		},
 		{
 			ID:          "immich",
