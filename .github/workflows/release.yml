@@ -98,7 +98,7 @@ jobs:
           go vet ./...
           go test -v ./...
 
-      - name: Build Windows Release Executable & Archive
+      - name: Build Windows Release Executable, MSI Installer & Archive
         if: steps.ver.outputs.should_release == 'true'
         run: |
           $ver = "${{ steps.ver.outputs.version }}"
@@ -110,6 +110,7 @@ jobs:
 
           $exeName = "tide-node-$tag-windows-amd64.exe"
           $zipName = "tide-node-$tag-windows-amd64.zip"
+          $msiName = "tide-node-$tag-windows-amd64.msi"
 
           Copy-Item "dist/tide-node.exe" "dist/$exeName" -Force
 
@@ -123,9 +124,24 @@ jobs:
           Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/$zipName" -Force
           Remove-Item -Recurse -Force $stageDir
 
+          # 构建标准 Windows MSI 安装包（WiX v5，per-user 安装至 %LOCALAPPDATA%\Programs\TideNode）
+          $msiVer = ($ver -split "-")[0]
+          dotnet tool install --global wix --version 5.0.2
+          $wixExe = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          $exeFull = (Resolve-Path "dist/tide-node.exe").Path
+          & $wixExe build scripts/tide-node.wxs `
+            -arch x64 `
+            -d "ProductVersion=$msiVer" `
+            -d "ExePath=$exeFull" `
+            -o "dist/$msiName"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "WiX MSI 构建失败"
+            exit $LASTEXITCODE
+          }
+
           # 生成 SHA256 校验文件
           $hashes = @()
-          foreach ($f in @($exeName, $zipName)) {
+          foreach ($f in @($msiName, $exeName, $zipName)) {
             $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
             $hashes += "$h  $f"
           }
@@ -139,6 +155,7 @@ jobs:
         with:
           name: tide-node-${{ steps.ver.outputs.tag }}-windows-amd64
           path: |
+            dist/tide-node-${{ steps.ver.outputs.tag }}-windows-amd64.msi
             dist/tide-node-${{ steps.ver.outputs.tag }}-windows-amd64.exe
             dist/tide-node-${{ steps.ver.outputs.tag }}-windows-amd64.zip
             dist/SHA256SUMS.txt
@@ -149,6 +166,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
+          $msi = "dist/tide-node-$tag-windows-amd64.msi"
           $exe = "dist/tide-node-$tag-windows-amd64.exe"
           $zip = "dist/tide-node-$tag-windows-amd64.zip"
           $sums = "dist/SHA256SUMS.txt"
@@ -156,11 +174,11 @@ jobs:
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release $tag already exists; updating assets..."
-            gh release upload $tag $exe $zip $sums --clobber
+            gh release upload $tag $msi $exe $zip $sums --clobber
           } else {
             $args = @(
               "release", "create", $tag,
-              $exe, $zip, $sums,
+              $msi, $exe, $zip, $sums,
               "--title", "Tide Node $tag",
               "--generate-notes",
               "--target", "${{ github.sha }}"

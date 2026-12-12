@@ -2,7 +2,6 @@ package views
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -40,6 +39,7 @@ type ModelsState struct {
 	VisionModels    *ui.Signal[[]providers.ModelInfo]
 	WhisperModels   *ui.Signal[[]providers.ModelInfo]
 	CustomTag       *ui.Signal[string]
+	DownloadTasks   *ui.Signal[[]core.DownloadTask]
 	Progress        *ui.Signal[string]
 	ProgressPct     *ui.Signal[float64]
 	PullingTag      *ui.Signal[string]
@@ -49,11 +49,12 @@ type ModelsState struct {
 	GPUName         string
 
 	// Collapsible state for each installed model/cache group
-	OpenOllama  *ui.Signal[bool]
-	OpenLAMQ    *ui.Signal[bool]
-	OpenImmich  *ui.Signal[bool]
-	OpenVision  *ui.Signal[bool]
-	OpenWhisper *ui.Signal[bool]
+	OpenSystemOne *ui.Signal[bool]
+	OpenOllama    *ui.Signal[bool]
+	OpenLAMQ      *ui.Signal[bool]
+	OpenImmich    *ui.Signal[bool]
+	OpenVision    *ui.Signal[bool]
+	OpenWhisper   *ui.Signal[bool]
 
 	ConfirmOpen *ui.Signal[bool]
 	PendingDel  *ui.Signal[pendingDelete]
@@ -80,6 +81,7 @@ func NewModelsState(mgr *core.Manager) *ModelsState {
 		VisionModels:    ui.NewSignalFunc([]providers.ModelInfo(nil), func(a, b []providers.ModelInfo) bool { return false }),
 		WhisperModels:   ui.NewSignalFunc([]providers.ModelInfo(nil), func(a, b []providers.ModelInfo) bool { return false }),
 		CustomTag:       ui.NewSignal(""),
+		DownloadTasks:   ui.NewSignalFunc(mgr.DownloadTasks(), func(a, b []core.DownloadTask) bool { return false }),
 		Progress:        ui.NewSignal(""),
 		ProgressPct:     ui.NewSignal(0.0),
 		PullingTag:      ui.NewSignal(""),
@@ -87,6 +89,7 @@ func NewModelsState(mgr *core.Manager) *ModelsState {
 		Busy:            ui.NewSignal(false),
 		TotalVRAMMB:     vram,
 		GPUName:         g.Name,
+		OpenSystemOne:   ui.NewSignal(true),
 		OpenOllama:      ui.NewSignal(true),
 		OpenLAMQ:        ui.NewSignal(true),
 		OpenImmich:      ui.NewSignal(true),
@@ -114,6 +117,7 @@ func RefreshLocalModels(mgr *core.Manager, st *ModelsState, post func(func())) {
 			st.ImmichModels.Set(immichList)
 			st.VisionModels.Set(visionList)
 			st.WhisperModels.Set(whisperList)
+			st.DownloadTasks.Set(mgr.DownloadTasks())
 			st.LoadingLocal.Set(false)
 		})
 	}()
@@ -183,7 +187,23 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 	vramGB := float64(st.TotalVRAMMB) / 1024.0
 
 	anyExpanded := func() bool {
-		return st.OpenOllama.Get() || st.OpenLAMQ.Get() || st.OpenImmich.Get() || st.OpenVision.Get() || st.OpenWhisper.Get()
+		return st.OpenSystemOne.Get() || st.OpenOllama.Get() || st.OpenLAMQ.Get() || st.OpenImmich.Get() || st.OpenVision.Get() || st.OpenWhisper.Get()
+	}
+
+	taskStatusFor := func(providerID, modelID string) (core.DownloadTask, bool) {
+		target := strings.ToLower(strings.TrimSpace(modelID))
+		for _, t := range st.DownloadTasks.Get() {
+			if !strings.EqualFold(t.ProviderID, providerID) {
+				continue
+			}
+			tn := strings.ToLower(strings.TrimSpace(t.ModelID))
+			if tn == target || tn == target+":latest" || strings.TrimSuffix(tn, ":latest") == target {
+				if t.Status != core.DownloadCompleted {
+					return t, true
+				}
+			}
+		}
+		return core.DownloadTask{}, false
 	}
 
 	// Clear active search results when switching between Ollama and HuggingFace catalogs
@@ -324,26 +344,127 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 				Pill(vramLabel, PillNeutral, false)
 			})
 
-			// Cancellable live download progress card
-			ui.Show(func() bool { return st.Progress.Get() != "" }, func() {
-				ui.Column().Style(Card).Children(func() {
-					ui.Row().Style(RowGap12).Children(func() {
-						IconSquare(IconDownload, ColIconBg, ColIconFg, 32)
-						ui.Column().Style(ColGap2, Grow1).Children(func() {
-							ui.Text(st.Progress).Style(BodyMed, s.SingleLine(true))
-							ui.Text("模型拉取支持断点续传，取消不会损坏已有分片").Style(Faint)
+			// Multi-Model Download Queue Card (supports concurrent chunked download, queue, pause, resume & cancel)
+			ui.Show(func() bool { return len(st.DownloadTasks.Get()) > 0 }, func() {
+				ui.Column().Style(CardTight).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(11, 16), s.Gap(10), s.Align(s.Center)).Children(func() {
+						IconSquare(IconDownload, ColIconBg, ColIconFg, 28)
+						ui.Column().Style(s.Gap(1), Grow1).Children(func() {
+							ui.Text(func() string {
+								tasks := st.DownloadTasks.Get()
+								active, queued, paused := 0, 0, 0
+								for _, t := range tasks {
+									switch t.Status {
+									case core.DownloadRunning:
+										active++
+									case core.DownloadQueued:
+										queued++
+									case core.DownloadPaused:
+										paused++
+									}
+								}
+								return fmt.Sprintf("下载队列（共 %d 项 · 下载中 %d · 排队 %d · 已暂停 %d）", len(tasks), active, queued, paused)
+							}).Style(BodyMed)
+							ui.Text("支持多模型排队、6 线程分块加速、随时暂停断点续传与 SHA256 完整性校验").Style(Faint)
 						})
-						ui.Text(func() string { return fmt.Sprintf("%.0f%%", st.ProgressPct.Get()) }).Style(MonoSmall, s.FontWeight(s.Semibold))
-						IconBtn(IconX, "取消下载", BtnDanger, func() {
-							prov := st.PullingProvider.Peek()
-							if prov == "" {
-								prov = "ollama"
-							}
-							mgr.CancelOperation("pull:" + prov)
-							nav.Toast(ToastWarning, "正在中止模型下载流...")
+						IconBtn(IconTrash, "清理已完成", BtnSubtle, func() {
+							mgr.ClearFinishedDownloads()
+							st.DownloadTasks.Set(mgr.DownloadTasks())
 						})
 					})
-					MetricBar(func() float64 { return st.ProgressPct.Get() / 100.0 }, 6)
+
+					RowDivider()
+
+					ui.Dynamic(func() {
+						tasks := st.DownloadTasks.Get()
+						for i, task := range tasks {
+							t := task
+							if i > 0 {
+								RowDivider()
+							}
+							engineBadge := "Ollama"
+							if t.ProviderID == "lamq" {
+								engineBadge = "LookAtMyQuant"
+							}
+							statusKind := PillNeutral
+							statusLabel := "排队中"
+							switch t.Status {
+							case core.DownloadRunning:
+								statusKind = PillAccent
+								statusLabel = fmt.Sprintf("下载中 %.0f%%", t.Percent)
+							case core.DownloadPaused:
+								statusKind = PillAmber
+								statusLabel = fmt.Sprintf("已暂停 %.0f%%", t.Percent)
+							case core.DownloadCompleted:
+								statusKind = PillGreen
+								statusLabel = "已完成"
+							case core.DownloadFailed:
+								statusKind = PillRose
+								statusLabel = "失败"
+							}
+							ui.Column().Style(s.Width(s.Fill), s.Padding(11, 16), s.Gap(7)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+									ui.Text(t.ModelID).Style(MonoSmall, s.FontWeight(s.Semibold), Grow1, s.SingleLine(true))
+									Pill(engineBadge, PillNeutral, false)
+									Pill(statusLabel, statusKind, t.Status == core.DownloadRunning || t.Status == core.DownloadPaused)
+
+									switch t.Status {
+									case core.DownloadRunning:
+										IconBtn(IconPause, "暂停", BtnGhost, func() {
+											mgr.PauseModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+											nav.Toast(ToastInfo, "已暂停下载", t.ModelID+"（已保留断点分片）")
+										})
+										IconBtn(IconX, "取消", BtnDanger, func() {
+											mgr.CancelModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+											nav.Toast(ToastWarning, "已取消下载", t.ModelID)
+										})
+									case core.DownloadPaused:
+										IconBtn(IconPlay, "继续", BtnSoftAccent, func() {
+											mgr.ResumeModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+											nav.Toast(ToastSuccess, "已恢复下载", t.ModelID)
+										})
+										IconBtn(IconX, "取消", BtnDanger, func() {
+											mgr.CancelModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+										})
+									case core.DownloadQueued:
+										IconBtn(IconPause, "暂停", BtnGhost, func() {
+											mgr.PauseModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+										})
+										IconBtn(IconX, "移出", BtnDanger, func() {
+											mgr.CancelModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+										})
+									case core.DownloadFailed:
+										IconBtn(IconRotateCw, "重试", BtnSoftAccent, func() {
+											mgr.ResumeModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+										})
+										IconBtn(IconX, "移除", BtnSubtle, func() {
+											mgr.CancelModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+										})
+									case core.DownloadCompleted:
+										IconBtn(IconX, "移除", BtnSubtle, func() {
+											mgr.CancelModelDownload(t.ID)
+											st.DownloadTasks.Set(mgr.DownloadTasks())
+										})
+									}
+								})
+								if t.Status == core.DownloadRunning || t.Status == core.DownloadPaused {
+									pct := t.Percent
+									MetricBar(func() float64 { return pct / 100.0 }, 5)
+								}
+								if t.Message != "" {
+									ui.Text(t.Message).Style(Faint, s.SingleLine(true))
+								}
+							})
+						}
+					})
 				})
 			})
 
@@ -450,10 +571,19 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 												ui.Dynamic(func() {
 													if isModelInstalled(st.LAMQModels.Get(), repoName) {
 														Pill("已下载 (LookAtMyQuant)", PillGreen, true)
+													} else if tk, ok := taskStatusFor("lamq", repoName); ok {
+														if tk.Status == core.DownloadPaused {
+															IconBtn(IconPlay, fmt.Sprintf("继续 %.0f%%", tk.Percent), BtnSoftAccent, func() {
+																mgr.ResumeModelDownload(tk.ID)
+																st.DownloadTasks.Set(mgr.DownloadTasks())
+															})
+														} else {
+															Pill("队列中", PillAccent, true)
+														}
 													} else {
-														IconBtn(IconDownload, "下载到 LookAtMyQuant", BtnGhost, func() {
+														IconBtn(IconDownload, "加入下载队列", BtnGhost, func() {
 															pullModelWithProvider(mgr, st, post, nav, "lamq", repoName)
-														}).Disabled(st.Busy)
+														})
 													}
 												})
 											} else if isHFGGUF {
@@ -462,10 +592,12 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 													ui.Dynamic(func() {
 														if isModelInstalled(st.LocalModels.Get(), fullTag) {
 															Pill("已安装 (Ollama)", PillGreen, true)
+														} else if _, ok := taskStatusFor("ollama", fullTag); ok {
+															Pill("队列中", PillAccent, true)
 														} else {
-															IconBtn(IconDownload, "通过 Ollama 拉取", BtnGhost, func() {
+															IconBtn(IconDownload, "加入队列 (Ollama)", BtnGhost, func() {
 																pullModelWithProvider(mgr, st, post, nav, "ollama", fullTag)
-															}).Disabled(st.Busy)
+															})
 														}
 													})
 												} else {
@@ -477,9 +609,13 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 																Pill(qTag+" · 已安装", PillGreen, true)
 																return
 															}
-															IconBtn(IconDownload, "Ollama 拉取 "+qTag, BtnChip, func() {
+															if _, ok := taskStatusFor("ollama", fullTag); ok {
+																Pill(qTag+" · 队列中", PillAccent, true)
+																return
+															}
+															IconBtn(IconDownload, "拉取 "+qTag, BtnChip, func() {
 																pullModelWithProvider(mgr, st, post, nav, "ollama", fullTag)
-															}).Disabled(st.Busy)
+															})
 														})
 													}
 												}
@@ -488,10 +624,12 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 												ui.Dynamic(func() {
 													if isModelInstalled(st.LocalModels.Get(), fullTag) {
 														Pill("已安装 "+fullTag, PillGreen, true)
+													} else if _, ok := taskStatusFor("ollama", fullTag); ok {
+														Pill("队列中", PillAccent, true)
 													} else {
 														IconBtn(IconDownload, "拉取 "+fullTag, BtnGhost, func() {
 															pullModelWithProvider(mgr, st, post, nav, "ollama", fullTag)
-														}).Disabled(st.Busy)
+														})
 													}
 												})
 											} else {
@@ -507,10 +645,13 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 															Pill(sizeTag+" · 已安装", PillGreen, true)
 															return
 														}
+														if _, ok := taskStatusFor("ollama", fullTag); ok {
+															Pill(sizeTag+" · 队列中", PillAccent, true)
+															return
+														}
 														dotCol := fitDotColor(fitLvl)
 														ui.ButtonBase().
 															Label("拉取 " + fullTag).
-															Disabled(st.Busy).
 															Style(BtnChip).
 															OnClick(func() {
 																pullModelWithProvider(mgr, st, post, nav, "ollama", fullTag)
@@ -567,10 +708,19 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 														ui.Dynamic(func() {
 															if isModelInstalled(st.LAMQModels.Get(), repoID) {
 																Pill("已下载", PillGreen, true)
+															} else if tk, ok := taskStatusFor("lamq", repoID); ok {
+																if tk.Status == core.DownloadPaused {
+																	IconBtn(IconPlay, fmt.Sprintf("继续 %.0f%%", tk.Percent), BtnSoftAccent, func() {
+																		mgr.ResumeModelDownload(tk.ID)
+																		st.DownloadTasks.Set(mgr.DownloadTasks())
+																	})
+																} else {
+																	Pill("队列中", PillAccent, true)
+																}
 															} else {
 																IconBtn(IconDownload, "下载", BtnGhost, func() {
 																	pullModelWithProvider(mgr, st, post, nav, "lamq", repoID)
-																}).Disabled(st.Busy)
+																})
 															}
 														})
 													})
@@ -618,10 +768,19 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 													ui.Dynamic(func() {
 														if isModelInstalled(st.LocalModels.Get(), modelID) {
 															Pill("已安装", PillGreen, true)
+														} else if tk, ok := taskStatusFor("ollama", modelID); ok {
+															if tk.Status == core.DownloadPaused {
+																IconBtn(IconPlay, fmt.Sprintf("继续 %.0f%%", tk.Percent), BtnSoftAccent, func() {
+																	mgr.ResumeModelDownload(tk.ID)
+																	st.DownloadTasks.Set(mgr.DownloadTasks())
+																})
+															} else {
+																Pill("队列中", PillAccent, true)
+															}
 														} else {
 															IconBtn(IconDownload, "拉取", BtnGhost, func() {
 																pullModelWithProvider(mgr, st, post, nav, "ollama", modelID)
-															}).Disabled(st.Busy)
+															})
 														}
 													})
 												})
@@ -652,7 +811,7 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 								Placeholder("粘贴 HuggingFace 链接/仓库名（自动识别 LookAtMyQuant / GGUF）或输入 Ollama Tag，如 qwen3.5:9b").
 								OnSubmit(submitSmartPull).
 								Style(Grow1)
-							IconBtn(IconDownload, "智能拉取", BtnGhost, submitSmartPull).Disabled(st.Busy)
+							IconBtn(IconDownload, "加入下载队列", BtnGhost, submitSmartPull)
 						})
 					})
 				},
@@ -703,6 +862,7 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 								BtnGhost,
 								func() {
 									next := !anyExpanded()
+									st.OpenSystemOne.Set(next)
 									st.OpenOllama.Set(next)
 									st.OpenLAMQ.Set(next)
 									st.OpenImmich.Set(next)
@@ -753,50 +913,287 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 							})
 						})
 
-						// Group 1: Ollama local models (collapsible)
+						// Group 0: Dedicated System One Decision Model group (clearly separated from chat LLMs)
+						ui.Column().Style(CardTight).Children(func() {
+							ui.ButtonBase().
+								Label("展开或折叠 System One 决策模型").
+								Style(s.Of(
+									s.Direction(s.Horizontal),
+									s.Width(s.Fill),
+									s.Padding(13, 18),
+									s.Gap(10),
+									s.Align(s.Center),
+									s.Cursor(s.CursorPointer),
+									s.Hover(s.Background(ColCardHover)),
+								)).
+								OnClick(func() { st.OpenSystemOne.Set(!st.OpenSystemOne.Peek()) }).
+								Children(func() {
+									ui.Icon(func() *ui.SVG {
+										if st.OpenSystemOne.Get() {
+											return IconChevronDown
+										}
+										return IconChevronRight
+									}).Style(s.Width(15), s.Height(15), s.TextColor(ColInkMuted))
+									ui.Column().Style(s.Gap(1), Grow1).Children(func() {
+										ui.Text("System One 决策模型（暴露至 POST /v1/systemone）").Style(H2)
+										ui.Text("专门服务结构化路由分类接口，与普通对话大模型独立管理；支持原生决策模型与 CPU/GPU 一键切换").Style(Faint)
+									})
+									ui.Dynamic(func() {
+										dc := mgr.Config().Providers.Decision
+										if strings.TrimSpace(dc.Model) != "" {
+											if dc.ForceCPU {
+												Pill("CPU · 0 显存", PillAccent, true)
+											} else {
+												Pill("GPU 加速", PillGreen, true)
+											}
+										} else {
+											Pill("内置 CPU 规则", PillNeutral, false)
+										}
+									})
+								})
+
+							ui.Show(st.OpenSystemOne, func() {
+								RowDivider()
+								ui.Dynamic(func() {
+									cfg := mgr.Config()
+									decModel := strings.TrimSpace(cfg.Providers.Decision.Model)
+									decForceCPU := cfg.Providers.Decision.ForceCPU
+									if decModel == "" {
+										ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10), s.Align(s.Center)).Children(func() {
+											ui.Column().Style(s.Gap(2), Grow1).Children(func() {
+												ui.Row().Style(RowGap8).Children(func() {
+													ui.Text("builtin-systemone-cpu").Style(MonoSmall, s.FontWeight(s.Semibold))
+													Pill("内置规则 · CPU", PillGreen, true)
+												})
+												ui.Text("尚未绑定开源模型，当前由内置 Go 规则引擎响应 /v1/systemone（可在下方 Ollama 列表中点击「设为决策」）").Style(Faint)
+											})
+										})
+										return
+									}
+
+									// Find matching ModelInfo from local Ollama models if installed.
+									var matched *providers.ModelInfo
+									for _, item := range st.LocalModels.Get() {
+										if strings.EqualFold(item.Name, decModel) {
+											cp := item
+											matched = &cp
+											break
+										}
+									}
+
+									ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10), s.Align(s.Center), s.Hover(s.Background(ColCardHover))).Children(func() {
+										ui.Column().Style(s.Gap(2), Grow1).Children(func() {
+											ui.Row().Style(RowGap8, s.Wrap(true)).Children(func() {
+												ui.Text(decModel).Style(MonoSmall, s.FontWeight(s.Semibold))
+												if matched != nil && matched.LoadedVRAM {
+													if matched.VRAMUsedMB > 0 {
+														Pill(fmt.Sprintf("GPU 运行中 · %.1fGB", float64(matched.VRAMUsedMB)/1024.0), PillGreen, true)
+													} else {
+														Pill("CPU 运行中", PillBlue, true)
+													}
+												} else {
+													Pill("已绑定 · 待命", PillGreen, false)
+												}
+												if decForceCPU {
+													Pill("执行设备：CPU", PillAccent, false)
+												} else {
+													Pill("执行设备：GPU", PillAccent, false)
+												}
+											})
+											sizeHint := "已配置"
+											if matched != nil {
+												sizeHint = "占用 " + formatModelSize(matched.SizeBytes)
+											}
+											ui.Text(fmt.Sprintf("%s · 调用路径 POST /v1/systemone（支持原生决策模型与 Chat 小模型）", sizeHint)).Style(Faint, s.SingleLine(true))
+										})
+
+										CopyBtn(IconCopy, "复制名", "复制决策模型名称", BtnSubtle, func() string { return decModel }, "已复制模型名 "+decModel)
+
+										if matched != nil && matched.LoadedVRAM {
+											IconBtn(IconStop, "卸载", BtnGhost, func() {
+												st.Busy.Set(true)
+												go func() {
+													err := mgr.UnloadModel(context.Background(), "ollama", decModel)
+													post(func() {
+														st.Busy.Set(false)
+														if err != nil {
+															nav.Toast(ToastError, "卸载失败", err.Error())
+														} else {
+															nav.Toast(ToastSuccess, "已卸载 "+decModel)
+														}
+														RefreshLocalModels(mgr, st, post)
+													})
+												}()
+											}).Disabled(st.Busy)
+										}
+
+										nextForceCPU := !decForceCPU
+										devBtnText := "切到 GPU"
+										devBtnIcon := IconZap
+										if !decForceCPU {
+											devBtnText = "切回 CPU"
+											devBtnIcon = IconCpu
+										}
+										IconBtn(devBtnIcon, devBtnText, BtnSoftAccent, func() {
+											if err := mgr.SetDecisionDevice(nextForceCPU); err != nil {
+												nav.Toast(ToastError, "切换失败", err.Error())
+												return
+											}
+											if nextForceCPU {
+												nav.Toast(ToastSuccess, "决策模型已切回纯 CPU", decModel+"（0 显存占用）")
+											} else {
+												nav.Toast(ToastSuccess, "决策模型已切至 GPU", decModel+"（Ollama GPU 加速）")
+											}
+											RefreshLocalModels(mgr, st, post)
+										}).Tooltip("即时切换此决策模型在 CPU (0 显存) 或 GPU 上执行")
+
+										IconBtn(IconX, "取消决策", BtnGhost, func() {
+											if err := mgr.ClearDecisionModel(); err != nil {
+												nav.Toast(ToastError, "取消失败", err.Error())
+												return
+											}
+											nav.Toast(ToastInfo, "已取消决策模型绑定", "模型已移回下方 Ollama 列表，System One 恢复内置规则")
+											RefreshLocalModels(mgr, st, post)
+										}).Tooltip("取消绑定并移回普通 Ollama 模型列表")
+
+										if matched != nil {
+											delBytes := matched.SizeBytes
+											IconBtn(IconTrash, "删除", BtnDanger, func() {
+												st.PendingDel.Set(pendingDelete{
+													ProviderID: "ollama",
+													Name:       decModel,
+													SizeLabel:  formatModelSize(delBytes),
+													IsCache:    false,
+												})
+												st.ConfirmOpen.Set(true)
+											}).Disabled(st.Busy)
+										}
+									})
+								})
+							})
+						})
+
+						// Group 1: Regular Ollama LLMs (excludes the model currently assigned to System One above)
+						filteredRegularOllama := ui.NewMemoFunc(func() []providers.ModelInfo {
+							decModel := strings.TrimSpace(mgr.Config().Providers.Decision.Model)
+							all := filteredLocal.Get()
+							if decModel == "" {
+								return all
+							}
+							out := make([]providers.ModelInfo, 0, len(all))
+							for _, m := range all {
+								if strings.EqualFold(m.Name, decModel) {
+									continue
+								}
+								out = append(out, m)
+							}
+							return out
+						}, func(a, b []providers.ModelInfo) bool { return false })
+
 						renderCollapsibleGroup(
-							"Ollama 大模型",
-							"支持指定为 System One 纯 CPU 路由决策模型",
+							"Ollama 普通大模型（按开关开放至 POST /v1/*）",
+							"打开左侧开关即对外开放至 /v1/models（收到请求按需加载），关闭则隐藏并释放显存；点击「设为决策」可移入上方 System One 组",
 							st.OpenOllama,
-							filteredLocal,
+							filteredRegularOllama,
 							func(items []providers.ModelInfo) {
-								decModel := mgr.Config().Providers.Decision.Model
 								for i, m := range items {
 									modelName := m.Name
 									modelBytes := m.SizeBytes
 									loaded := m.LoadedVRAM
+									vramMB := m.VRAMUsedMB
+									exposed := mgr.IsModelExposed("ollama", modelName)
+									exposedSig := ui.NewSignal(exposed)
 									if i > 0 {
 										RowDivider()
 									}
 									ui.Row().Style(
 										s.Width(s.Fill),
 										s.Padding(12, 18),
-										s.Gap(12),
+										s.Gap(10),
 										s.Align(s.Center),
 										s.Hover(s.Background(ColCardHover)),
 									).Children(func() {
-										ui.Text(modelName).Style(MonoSmall, s.FontWeight(s.Semibold), Grow1)
-										ui.Text(formatModelSize(modelBytes)).Style(MonoMuted)
-										if loaded {
-											Pill("显存中", PillGreen, true)
-										}
-										if strings.EqualFold(decModel, modelName) {
-											Pill("决策模型", PillAccent, true)
-										} else {
-											IconBtn(IconCpu, "设为决策", BtnGhost, func() {
-												err := mgr.UpdateConfig(func(c *config.Config) {
-													c.Providers.Decision.Mode = "ollama"
-													c.Providers.Decision.Model = modelName
-													c.Providers.Decision.ForceCPU = true
-												})
-												if err != nil {
-													nav.Toast(ToastError, "设置失败", err.Error())
-												} else {
-													nav.Toast(ToastSuccess, "已设为决策模型", modelName+"（纯 CPU 推理）")
+										StyledSwitch(exposedSig, "开放 "+modelName+" 至 /v1/*", func(on bool) {
+											go func() {
+												err := mgr.SetModelExposed(context.Background(), "ollama", modelName, on)
+												post(func() {
+													if err != nil {
+														exposedSig.Set(!on)
+														nav.Toast(ToastError, "更新失败", err.Error())
+													} else if on {
+														nav.Toast(ToastSuccess, "已开启对外服务", modelName+" 已开放至 /v1")
+													} else {
+														nav.Toast(ToastInfo, "已关闭对外服务", modelName+" 已从 /v1 隐藏并释放显存")
+													}
 													RefreshLocalModels(mgr, st, post)
+												})
+											}()
+										}).Tooltip(func() string {
+											if exposed {
+												return "点击关闭：从 /v1 隐藏并释放显存"
+											}
+											return "点击开启：将此模型开放至局域网 /v1 接口"
+										})
+
+										ui.Column().Style(s.Gap(2), Grow1).Children(func() {
+											ui.Row().Style(RowGap8, s.Wrap(true)).Children(func() {
+												ui.Text(modelName).Style(MonoSmall, s.FontWeight(s.Semibold))
+												if loaded {
+													if vramMB > 0 {
+														Pill(fmt.Sprintf("GPU 运行中 · %.1fGB", float64(vramMB)/1024.0), PillGreen, true)
+													} else {
+														Pill("CPU 运行中", PillBlue, true)
+													}
+												} else if exposed {
+													Pill("已开启 · 待命", PillGreen, false)
+												} else {
+													Pill("未开启", PillNeutral, false)
 												}
 											})
+											subText := fmt.Sprintf("占用 %s · 仅本地存档（打开左侧开关可开放至 /v1）", formatModelSize(modelBytes))
+											if exposed {
+												subText = fmt.Sprintf("占用 %s · 已开放 /v1 · model: %s", formatModelSize(modelBytes), modelName)
+											}
+											ui.Text(subText).Style(Faint, s.SingleLine(true))
+										})
+
+										CopyBtn(IconCopy, "复制名", "复制 OpenAI API model 参数名", BtnSubtle, func() string { return modelName }, "已复制模型名 "+modelName)
+
+										if loaded {
+											IconBtn(IconStop, "卸载", BtnGhost, func() {
+												st.Busy.Set(true)
+												go func() {
+													err := mgr.UnloadModel(context.Background(), "ollama", modelName)
+													post(func() {
+														st.Busy.Set(false)
+														if err != nil {
+															nav.Toast(ToastError, "卸载失败", err.Error())
+														} else {
+															nav.Toast(ToastSuccess, "已卸载 "+modelName)
+														}
+														RefreshLocalModels(mgr, st, post)
+													})
+												}()
+											}).Disabled(st.Busy)
 										}
+
+										IconBtn(IconCpu, "设为决策", BtnGhost, func() {
+											keepForceCPU := mgr.Config().Providers.Decision.ForceCPU
+											err := mgr.UpdateConfig(func(c *config.Config) {
+												c.Providers.Decision.Mode = "ollama"
+												c.Providers.Decision.Model = modelName
+											})
+											if err != nil {
+												nav.Toast(ToastError, "设置失败", err.Error())
+											} else {
+												devHint := "纯 CPU 推理，可随时切 GPU"
+												if !keepForceCPU {
+													devHint = "GPU 推理，可随时切 CPU"
+												}
+												nav.Toast(ToastSuccess, "已移入 System One 决策模型", modelName+"（"+devHint+"）")
+												RefreshLocalModels(mgr, st, post)
+											}
+										})
 										IconBtn(IconTrash, "删除", BtnDanger, func() {
 											st.PendingDel.Set(pendingDelete{
 												ProviderID: "ollama",
@@ -813,35 +1210,101 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 
 						// Group 1b: LookAtMyQuant HuggingFace models (collapsible)
 						renderCollapsibleGroup(
-							"LookAtMyQuant 模型 (HuggingFace)",
-							"极限冷热分层量化模型，可一键设为 LookAtMyQuant 引擎当前启动模型",
+							"LookAtMyQuant 模型 · HuggingFace（按开关开放至 POST /v1/*）",
+							"打开开关即对外开放至 /v1/models（请求到达时自动切换加载），关闭则隐藏并释放显存",
 							st.OpenLAMQ,
 							filteredLAMQ,
 							func(items []providers.ModelInfo) {
-								activeLAMQ := mgr.Config().Providers.LAMQ.Model
+								cfg := mgr.Config()
+								activeLAMQ := cfg.Providers.LAMQ.Model
+								lamqEnabled := cfg.Providers.LAMQ.Enabled
 								for i, m := range items {
 									repoName := m.Name
 									modelBytes := m.SizeBytes
 									loaded := m.LoadedVRAM
+									exposed := mgr.IsModelExposed("lamq", repoName)
+									exposedSig := ui.NewSignal(exposed)
 									if i > 0 {
 										RowDivider()
 									}
 									ui.Row().Style(
 										s.Width(s.Fill),
 										s.Padding(12, 18),
-										s.Gap(12),
+										s.Gap(10),
 										s.Align(s.Center),
 										s.Hover(s.Background(ColCardHover)),
 									).Children(func() {
-										ui.Text(repoName).Style(MonoSmall, s.FontWeight(s.Semibold), Grow1)
-										ui.Text(formatModelSize(modelBytes)).Style(MonoMuted)
+										StyledSwitch(exposedSig, "开放 "+repoName+" 至 /v1/*", func(on bool) {
+											go func() {
+												err := mgr.SetModelExposed(context.Background(), "lamq", repoName, on)
+												post(func() {
+													if err != nil {
+														exposedSig.Set(!on)
+														nav.Toast(ToastError, "更新失败", err.Error())
+													} else if on {
+														nav.Toast(ToastSuccess, "已开启对外服务", repoName+" 已开放至 /v1")
+													} else {
+														nav.Toast(ToastInfo, "已关闭对外服务", repoName+" 已从 /v1 隐藏并释放显存")
+													}
+													RefreshLocalModels(mgr, st, post)
+												})
+											}()
+										}).Tooltip(func() string {
+											if exposed {
+												return "点击关闭：从 /v1 隐藏并停止运行"
+											}
+											return "点击开启：将此模型开放至局域网 /v1 接口"
+										})
+
+										ui.Column().Style(s.Gap(2), Grow1).Children(func() {
+											ui.Row().Style(RowGap8, s.Wrap(true)).Children(func() {
+												ui.Text(repoName).Style(MonoSmall, s.FontWeight(s.Semibold))
+												if loaded {
+													Pill("运行中", PillGreen, true)
+												} else if exposed && lamqEnabled {
+													Pill("已开启 · 按需切换", PillGreen, false)
+												} else if exposed {
+													Pill("已开启 · 引擎未启用", PillAmber, false)
+												} else {
+													Pill("未开启", PillNeutral, false)
+												}
+												if strings.EqualFold(activeLAMQ, repoName) {
+													Pill("默认模型", PillAccent, false)
+												}
+											})
+											subText := fmt.Sprintf("占用 %s · 仅本地存档（打开左侧开关可开放至 /v1）", formatModelSize(modelBytes))
+											if exposed {
+												subText = fmt.Sprintf("占用 %s · 已开放 /v1 · model: %s", formatModelSize(modelBytes), repoName)
+											}
+											ui.Text(subText).Style(Faint, s.SingleLine(true))
+										})
+
+										CopyBtn(IconCopy, "复制名", "复制 OpenAI API model 参数名", BtnSubtle, func() string { return repoName }, "已复制模型名 "+repoName)
+
 										if loaded {
-											Pill("运行中", PillGreen, true)
+											IconBtn(IconStop, "卸载", BtnGhost, func() {
+												st.Busy.Set(true)
+												go func() {
+													err := mgr.UnloadModel(context.Background(), "lamq", repoName)
+													post(func() {
+														st.Busy.Set(false)
+														if err != nil {
+															nav.Toast(ToastError, "卸载失败", err.Error())
+														} else {
+															nav.Toast(ToastSuccess, "已停止并释放 "+repoName)
+														}
+														RefreshLocalModels(mgr, st, post)
+													})
+												}()
+											}).Disabled(st.Busy)
 										}
-										if strings.EqualFold(activeLAMQ, repoName) {
-											Pill("当前模型", PillAccent, true)
-										} else {
-											IconBtn(IconZap, "设为当前", BtnGhost, func() {
+
+										if !strings.EqualFold(activeLAMQ, repoName) || !loaded {
+											btnLbl := "设为当前"
+											if strings.EqualFold(activeLAMQ, repoName) && lamqEnabled && !loaded {
+												btnLbl = "立即加载"
+											}
+											IconBtn(IconZap, btnLbl, BtnGhost, func() {
 												err := mgr.UpdateConfig(func(c *config.Config) {
 													c.Providers.LAMQ.Model = repoName
 												})
@@ -849,7 +1312,7 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 													nav.Toast(ToastError, "设置失败", err.Error())
 													return
 												}
-												nav.Toast(ToastSuccess, "已切换 LookAtMyQuant 默认模型", repoName)
+												nav.Toast(ToastSuccess, "已设为 LookAtMyQuant 当前模型", repoName)
 												if mgr.IsProviderEnabled("lamq") {
 													go func() {
 														_ = mgr.StopProvider(context.Background(), "lamq")
@@ -875,7 +1338,7 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 							},
 						)
 
-						// Groups 2-4: Collapsible Cache Sections
+						// Groups 2-4: Collapsible Engine Internal Cache Sections
 						renderCacheRows := func(providerID string) func([]providers.ModelInfo) {
 							return func(list []providers.ModelInfo) {
 								for i, m := range list {
@@ -907,9 +1370,9 @@ func RenderModels(mgr *core.Manager, st *ModelsState, post func(func()), nav *Na
 							}
 						}
 
-						renderCollapsibleGroup("Immich ML 视觉缓存", "相册人脸识别与 CLIP 语义检索权重", st.OpenImmich, filteredImmich, renderCacheRows("immich_ml"))
-						renderCollapsibleGroup("Vision ONNX 缓存", "图像标签与角色识别模型缓存", st.OpenVision, filteredVision, renderCacheRows("vision"))
-						renderCollapsibleGroup("Whisper 语音缓存", "本地音频转写与字幕生成模型缓存", st.OpenWhisper, filteredWhisper, renderCacheRows("whisper"))
+						renderCollapsibleGroup("Immich ML 内置缓存（/immich/{key}/*）", "相册人脸识别与 CLIP 语义检索权重，由引擎按需自动下载和释放", st.OpenImmich, filteredImmich, renderCacheRows("immich_ml"))
+						renderCollapsibleGroup("Vision ONNX 内置缓存（/v1/vision/analyze）", "图像标签与动漫角色识别权重，由引擎按需自动下载和释放", st.OpenVision, filteredVision, renderCacheRows("vision"))
+						renderCollapsibleGroup("Whisper 语音内置缓存（/v1/audio/transcriptions）", "本地音频转写与字幕模型权重，由引擎按需自动下载和释放", st.OpenWhisper, filteredWhisper, renderCacheRows("whisper"))
 					})
 				},
 			)
@@ -951,30 +1414,11 @@ func pullModelWithProvider(mgr *core.Manager, st *ModelsState, post func(func())
 	if providerID == "" {
 		providerID = "ollama"
 	}
-	st.Busy.Set(true)
-	st.PullingProvider.Set(providerID)
-	st.PullingTag.Set(modelID)
-	engineLabel := "Ollama"
-	if providerID == "lamq" {
-		engineLabel = "LookAtMyQuant"
+	_, alreadyActive := mgr.EnqueueModelDownload(providerID, modelID)
+	st.DownloadTasks.Set(mgr.DownloadTasks())
+	if alreadyActive {
+		nav.Toast(ToastInfo, "已在下载队列中", modelID)
+	} else {
+		nav.Toast(ToastSuccess, "已加入下载队列", modelID+"（支持排队、暂停与断点续传）")
 	}
-	st.Progress.Set(fmt.Sprintf("正在通过 %s 拉取 %s...", engineLabel, modelID))
-	st.ProgressPct.Set(0)
-	go func() {
-		err := mgr.PullModel(context.Background(), providerID, modelID)
-		post(func() {
-			st.Busy.Set(false)
-			st.PullingTag.Set("")
-			st.Progress.Set("")
-			if errors.Is(err, context.Canceled) {
-				nav.Toast(ToastWarning, "已取消下载", modelID)
-			} else if err != nil {
-				fe := core.TranslateError(err)
-				nav.Toast(ToastError, fe.Title, fe.Detail)
-			} else {
-				nav.Toast(ToastSuccess, "模型拉取完成", modelID)
-			}
-			RefreshLocalModels(mgr, st, post)
-		})
-	}()
 }

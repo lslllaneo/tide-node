@@ -268,6 +268,9 @@ func TestGatewayGPUSemaphore_CPUBypassesGPULock(t *testing.T) {
 
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "127.0.0.1:11434" {
+			if r.URL.Path == "/v1/models" {
+				return textResp(http.StatusOK, `{"object":"list","data":[{"id":"qwen3.5:9b","object":"model"}]}`), nil
+			}
 			select {
 			case inFlight <- struct{}{}:
 			default:
@@ -323,6 +326,16 @@ func TestGatewayGPUSemaphore_CPUBypassesGPULock(t *testing.T) {
 		t.Fatalf("expected CPU route to bypass GPU lock, got %d %q", cpuRec.Code, cpuRec.Body.String())
 	}
 
+	// Lightweight metadata GET /v1/models must ALSO bypass GPU lock while inference is running.
+	modelsReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	modelsReq.RemoteAddr = "127.0.0.1:1004"
+	modelsReq.Header.Set("Authorization", "Bearer tok")
+	modelsRec := httptest.NewRecorder()
+	h.ServeHTTP(modelsRec, modelsReq)
+	if modelsRec.Code == http.StatusTooManyRequests {
+		t.Fatalf("expected GET /v1/models to bypass GPU lock, got 429")
+	}
+
 	// Second concurrent GPU request must return 429 after short timeout.
 	gpuReq2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	gpuReq2.RemoteAddr = "127.0.0.1:1003"
@@ -335,4 +348,140 @@ func TestGatewayGPUSemaphore_CPUBypassesGPULock(t *testing.T) {
 
 	close(blockCh)
 	wg.Wait()
+}
+
+type fakeLLMBridge struct {
+	*fakeBridge
+	localModels map[string][]string
+	exposed     map[string]map[string]bool
+	mu          sync.Mutex
+	loadedCalls []string
+}
+
+func (b *fakeLLMBridge) IsLLMModelExposed(providerID, modelID string) bool {
+	return b.exposed[providerID][modelID]
+}
+
+func (b *fakeLLMBridge) LocalLLMModels(ctx context.Context, providerID string) []string {
+	return b.localModels[providerID]
+}
+
+func (b *fakeLLMBridge) EnsureLLMModelReady(ctx context.Context, providerID, modelID string) error {
+	b.mu.Lock()
+	b.loadedCalls = append(b.loadedCalls, providerID+":"+modelID)
+	b.mu.Unlock()
+	return nil
+}
+
+func TestGatewayUnifiedV1_OnDemandLAMQDiscoveryAndSwitch(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "127.0.0.1:11434":
+			if r.URL.Path == "/v1/models" {
+				return textResp(http.StatusOK, `{"object":"list","data":[{"id":"qwen3.5:9b","object":"model"},{"id":"hidden-model:latest","object":"model"}]}`), nil
+			}
+			return textResp(http.StatusOK, "ollama-ok"), nil
+		case "127.0.0.1:3007":
+			if r.URL.Path == "/v1/models" {
+				// Simulate LAMQ cold before first request
+				return textResp(http.StatusBadGateway, "cold"), nil
+			}
+			return textResp(http.StatusOK, "lamq-switched-ok"), nil
+		default:
+			return textResp(http.StatusBadGateway, "unknown"), nil
+		}
+	})
+
+	uOllama, _ := url.Parse("http://127.0.0.1:11434")
+	uLAMQ, _ := url.Parse("http://127.0.0.1:3007")
+
+	bridge := &fakeLLMBridge{
+		fakeBridge: newFakeBridge("ready"),
+		localModels: map[string][]string{
+			"lamq": {
+				"shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB",
+				"shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB",
+			},
+		},
+		exposed: map[string]map[string]bool{
+			"ollama": {
+				"qwen3.5:9b": true,
+			},
+			"lamq": {
+				"shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB": true,
+			},
+		},
+	}
+	gw := NewServer(config.GatewayConfig{
+		AllowedCIDRs:      []string{"127.0.0.1/32"},
+		BearerToken:       "tok",
+		GPUMaxConcurrency: 1,
+		GPUQueueTimeoutMs: 500,
+	}, bridge)
+	gw.SetTransport(rt)
+	gw.ReloadRoutes([]providers.RouteSpec{
+		{ProviderID: "ollama", Prefix: "/v1/", Upstream: uOllama, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU, SupportSSE: true},
+		{ProviderID: "lamq", Prefix: "/v1/", Upstream: uLAMQ, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU, SupportSSE: true},
+	})
+	h := gw.Handler()
+
+	// 1. GET /v1/models must expose ONLY user-enabled models across Ollama & LAMQ, hiding disabled models.
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /v1/models, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"qwen3.5:9b", "Inkling-2-Mini-LookAtMyQuant-5.4GB"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected /v1/models to contain enabled model %q, got %s", want, body)
+		}
+	}
+	for _, hidden := range []string{"hidden-model:latest", "Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"} {
+		if strings.Contains(body, hidden) {
+			t.Fatalf("expected /v1/models to hide disabled model %q, got %s", hidden, body)
+		}
+	}
+
+	// 2. POST /v1/chat/completions targeting a disabled model must return 403 model_not_enabled.
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"hidden-model:latest","messages":[]}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "model_not_enabled") {
+		t.Fatalf("expected 403 model_not_enabled for disabled model, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 3. POST /v1/chat/completions targeting an enabled cold LAMQ model must route to lamq and invoke EnsureLLMModelReady.
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB","messages":[]}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "lamq-switched-ok" {
+		t.Fatalf("expected lamq-switched-ok, got %d %q", rec.Code, rec.Body.String())
+	}
+	bridge.mu.Lock()
+	calls := append([]string(nil), bridge.loadedCalls...)
+	bridge.mu.Unlock()
+	if len(calls) != 1 || calls[0] != "lamq:shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB" {
+		t.Fatalf("expected EnsureLLMModelReady called for lamq model, got %+v", calls)
+	}
+
+	// 4. Single-route LAMQ-only mode must STILL expose enabled local models and trigger on-demand switching.
+	gw.ReloadRoutes([]providers.RouteSpec{
+		{ProviderID: "lamq", Prefix: "/v1/", Upstream: uLAMQ, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU, SupportSSE: true},
+	})
+	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Inkling-2-Mini-LookAtMyQuant-5.4GB") {
+		t.Fatalf("expected single-route lamq /v1/models to list enabled local model, got %d %q", rec.Code, rec.Body.String())
+	}
 }

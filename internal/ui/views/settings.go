@@ -348,15 +348,20 @@ func RenderSettings(mgr *core.Manager, st *SettingsState, post func(func()), nav
 										})
 									})
 									RowDivider()
-									SettingRow("决策模型仅用 CPU", "System One 调用 Ollama 时传入 num_gpu=0，不占用显存（即时生效）", func() {
+									SettingRow("决策模型仅用 CPU", "开启时强制 0 显存并绕过 GPU 并发锁；关闭后走 Ollama GPU 加速并遵守并发锁（即时生效）", func() {
 										StyledSwitch(st.DecisionCPU, "决策模型仅用 CPU", func(on bool) {
-											if err := mgr.UpdateConfig(func(c *config.Config) {
-												c.Providers.Decision.ForceCPU = on
-											}); err != nil {
+											if mgr.Config().Providers.Decision.ForceCPU == on {
+												return
+											}
+											if err := mgr.SetDecisionDevice(on); err != nil {
 												nav.Toast(ToastError, "保存失败", err.Error())
 												return
 											}
-											nav.Toast(ToastSuccess, "已更新决策模型 CPU 偏好")
+											if on {
+												nav.Toast(ToastSuccess, "决策模型已切回纯 CPU")
+											} else {
+												nav.Toast(ToastSuccess, "决策模型已切至 GPU")
+											}
 										})
 									})
 								})

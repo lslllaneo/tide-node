@@ -534,12 +534,24 @@ func (a *AppController) buildMainView(winRef **mygo.Window) func() {
 					post(func() { overviewSt.GPU.Set(g) })
 				}
 			case core.EventConfigChanged:
-				eps := a.mgr.Endpoints()
-				post(func() { overviewSt.Endpoints.Set(eps) })
+				cfgNow := a.mgr.Config()
+				post(func() {
+					if settingsSt.DecisionCPU.Peek() != cfgNow.Providers.Decision.ForceCPU {
+						settingsSt.DecisionCPU.Set(cfgNow.Providers.Decision.ForceCPU)
+					}
+				})
+				views.RefreshOverviewStats(a.mgr, overviewSt, post)
+				views.RefreshEngines(a.mgr, enginesSt, post)
+				views.RefreshLocalModels(a.mgr, modelsSt, post)
 			case core.EventProviderUpdated:
 				views.RefreshEngines(a.mgr, enginesSt, post)
 				views.RefreshLocalModels(a.mgr, modelsSt, post)
 				views.RefreshOverviewStats(a.mgr, overviewSt, post)
+			case core.EventDownloadQueue:
+				tasks := a.mgr.DownloadTasks()
+				post(func() {
+					modelsSt.DownloadTasks.Set(tasks)
+				})
 			case core.EventProgress:
 				if ev.Progress != nil {
 					kind, stage, msg, pct := ev.Progress.Kind, ev.Progress.Stage, ev.Progress.Message, ev.Progress.Percent

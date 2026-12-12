@@ -55,18 +55,20 @@ type ProvidersConfig struct {
 }
 
 type LAMQConfig struct {
-	Enabled      bool   `yaml:"enabled"`
-	InternalPort int    `yaml:"internal_port"`
-	Device       string `yaml:"device,omitempty"`      // "cuda" | "cpu"
-	RouterMode   string `yaml:"router_mode,omitempty"` // "stock" | "balanced" | "fast"
-	Model        string `yaml:"model,omitempty"`       // Active HF repo id, e.g. "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"
+	Enabled       bool     `yaml:"enabled"`
+	InternalPort  int      `yaml:"internal_port"`
+	Device        string   `yaml:"device,omitempty"`         // "cuda" | "cpu"
+	RouterMode    string   `yaml:"router_mode,omitempty"`    // "stock" | "balanced" | "fast"
+	Model         string   `yaml:"model,omitempty"`          // Active HF repo id, e.g. "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB"
+	ExposedModels []string `yaml:"exposed_models,omitempty"` // Explicitly enabled models exposed on /v1/*
 }
 
 type OllamaConfig struct {
-	Enabled      bool   `yaml:"enabled"`
-	KeepAlive    string `yaml:"keep_alive"`
-	InternalPort int    `yaml:"internal_port"`
-	BinaryPath   string `yaml:"binary_path,omitempty"`
+	Enabled       bool     `yaml:"enabled"`
+	KeepAlive     string   `yaml:"keep_alive"`
+	InternalPort  int      `yaml:"internal_port"`
+	BinaryPath    string   `yaml:"binary_path,omitempty"`
+	ExposedModels []string `yaml:"exposed_models,omitempty"` // Explicitly enabled models exposed on /v1/*
 }
 
 type ImmichMLConfig struct {
@@ -448,6 +450,8 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	cp.Gateway.AllowedCIDRs = append([]string(nil), c.Gateway.AllowedCIDRs...)
 	cp.Schedule.AvoidProcesses = append([]string(nil), c.Schedule.AvoidProcesses...)
+	cp.Providers.Ollama.ExposedModels = append([]string(nil), c.Providers.Ollama.ExposedModels...)
+	cp.Providers.LAMQ.ExposedModels = append([]string(nil), c.Providers.LAMQ.ExposedModels...)
 	return &cp
 }
 

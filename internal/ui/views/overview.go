@@ -17,6 +17,7 @@ type OverviewState struct {
 	StateReason   *ui.Signal[string]
 	GPU           *ui.Signal[core.GPUSnapshot]
 	Endpoints     *ui.Signal[[]core.EndpointCard]
+	ActiveModels  *ui.Signal[[]core.ActiveModelEntry]
 	Metrics       *ui.Signal[core.GatewayMetrics]
 	ProbeResults  *ui.Signal[[]core.ProbeResult]
 	Probing       *ui.Signal[bool]
@@ -33,6 +34,7 @@ func NewOverviewState(mgr *core.Manager) *OverviewState {
 		StateReason:   ui.NewSignal(reason),
 		GPU:           ui.NewSignal(mgr.SampleGPU()),
 		Endpoints:     ui.NewSignalFunc(mgr.Endpoints(), func(a, b []core.EndpointCard) bool { return false }),
+		ActiveModels:  ui.NewSignalFunc([]core.ActiveModelEntry(nil), func(a, b []core.ActiveModelEntry) bool { return false }),
 		Metrics:       ui.NewSignal(mgr.Metrics()),
 		ProbeResults:  ui.NewSignalFunc([]core.ProbeResult(nil), func(a, b []core.ProbeResult) bool { return false }),
 		Probing:       ui.NewSignal(false),
@@ -45,19 +47,13 @@ func NewOverviewState(mgr *core.Manager) *OverviewState {
 
 func RefreshOverviewStats(mgr *core.Manager, st *OverviewState, post func(func())) {
 	go func() {
-		cards := mgr.ProviderCards(context.Background())
-		online := 0
-		for _, c := range cards {
-			if c.Health.Online {
-				online++
-			}
-		}
-		metrics := mgr.Metrics()
+		snap := mgr.OverviewSnapshot(context.Background())
 		post(func() {
-			st.OnlineCount.Set(online)
-			st.TotalCount.Set(len(cards))
-			st.Endpoints.Set(mgr.Endpoints())
-			st.Metrics.Set(metrics)
+			st.OnlineCount.Set(snap.OnlineCount)
+			st.TotalCount.Set(snap.TotalCount)
+			st.Endpoints.Set(snap.Endpoints)
+			st.ActiveModels.Set(snap.ActiveModels)
+			st.Metrics.Set(snap.Metrics)
 		})
 	}()
 }
@@ -382,15 +378,83 @@ func RenderOverview(mgr *core.Manager, st *OverviewState, post func(func()), nav
 				})
 			})
 
-			// 3. Airy Connection Endpoints Table (no trailing double border, in-place copy feedback)
+			// 3. Active Resident Models Strip (shows exactly what is loaded in VRAM/RAM right now)
+			ui.Column().Style(Card, s.Padding(13, 18), s.Gap(10)).Children(func() {
+				ui.Row().Style(RowGap10, s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+					IconSquare(IconSparkles, ColIconBg, ColIconFg, 28)
+					ui.Column().Style(s.Gap(1), Grow1).Children(func() {
+						ui.Text("当前运行中的模型").Style(BodyMed)
+						ui.Text(func() string {
+							list := st.ActiveModels.Get()
+							if len(list) == 0 {
+								return "当前无驻留模型 · 已下载的按需模型处于待命状态，收到请求时自动加载"
+							}
+							return fmt.Sprintf("共 %d 个模型正驻留显存/内存，空闲超时或点击卸载后自动释放", len(list))
+						}).Style(Faint)
+					})
+					IconBtn(IconBox, "管理模型", BtnGhost, func() { nav.GoModels() })
+				})
+
+				ui.Show(func() bool { return len(st.ActiveModels.Get()) > 0 }, func() {
+					RowDivider()
+					ui.Dynamic(func() {
+						list := st.ActiveModels.Get()
+						ui.Row().Style(RowGap8, s.Wrap(true)).Children(func() {
+							for _, am := range list {
+								entry := am
+								devLabel := entry.Device
+								if entry.VRAMUsedMB > 0 {
+									devLabel = fmt.Sprintf("%s %.1fGB", entry.Device, float64(entry.VRAMUsedMB)/1024.0)
+								} else if entry.Device == "CPU" {
+									devLabel = "CPU 0显存"
+								}
+								ui.Row().Style(
+									RowGap8,
+									s.Padding(6, 10),
+									s.Radius(9),
+									s.Background(ColSubtle),
+									s.BorderWidth(1),
+									s.BorderColor(ColHairline),
+								).Children(func() {
+									ui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(ColGreen))
+									ui.Text(entry.ModelName).Style(MonoSmall, s.FontWeight(s.Semibold))
+									Pill(entry.ProviderName+" · "+devLabel, PillNeutral, false)
+									if entry.Unloadable {
+										IconBtn(IconX, "卸载", s.Of(BtnSubtle, s.Padding(3, 7), s.FontSize(11)), func() {
+											if st.Busy.Peek() {
+												return
+											}
+											st.Busy.Set(true)
+											go func() {
+												err := mgr.UnloadModel(context.Background(), entry.ProviderID, entry.ModelName)
+												post(func() {
+													st.Busy.Set(false)
+													if err != nil {
+														nav.Toast(ToastError, "卸载失败", err.Error())
+													} else {
+														nav.Toast(ToastSuccess, "已卸载 "+entry.ModelName)
+													}
+													RefreshOverviewStats(mgr, st, post)
+												})
+											}()
+										}).Disabled(st.Busy)
+									}
+								})
+							}
+						})
+					})
+				})
+			})
+
+			// 4. Unified Service Topology & Exposed Endpoints (Endpoints <-> Backing Engines <-> Callable Models)
 			ui.Column().Style(ColGap12).Children(func() {
 				SectionHeader(
-					"接入地址",
-					"局域网内设备可直接将以下地址填入客户端（支持一键复制 URL 或 curl 测试命令）",
+					"对外暴露接口与可用模型",
+					"直观查看每个局域网接口的真实在线状态、承载引擎及可调用模型（点击模型标签直接复制 model 参数）",
 					func() {
 						IconBtn(IconRefresh, "刷新", BtnGhost, func() {
 							RefreshOverviewStats(mgr, st, post)
-							nav.Toast(ToastInfo, "已刷新节点状态")
+							nav.Toast(ToastInfo, "已刷新服务拓扑")
 						})
 						IconBtnDynamic(
 							func() *ui.SVG {
@@ -421,62 +485,153 @@ func RenderOverview(mgr *core.Manager, st *OverviewState, post func(func()), nav
 							if i > 0 {
 								RowDivider()
 							}
-							ui.Row().Style(
+							ui.Column().Style(
 								s.Width(s.Fill),
-								s.Padding(12, 18),
-								s.Gap(14),
-								s.Align(s.Center),
+								s.Padding(13, 18),
+								s.Gap(8),
 								s.Hover(s.Background(ColCardHover)),
 							).Children(func() {
-								// Service Name + Live Dot
-								ui.Row().Style(RowGap10, s.Width(178)).Children(func() {
-									dotCol := ColInkFaint
-									dotBg := ColSubtle
-									if c.Enabled {
-										dotCol = ColGreen
-										dotBg = ColGreenBg
+								// Primary Row: Service Name + Real Status + URL + Copy/curl Actions
+								ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center)).Children(func() {
+									// Service Name + Real Live Dot (green=ready, amber=warning, gray=disabled)
+									ui.Row().Style(RowGap10, s.Width(178)).Children(func() {
+										dotCol := ColInkFaint
+										dotBg := ColSubtle
+										switch c.Status {
+										case "ready":
+											dotCol = ColGreen
+											dotBg = ColGreenBg
+										case "warning":
+											dotCol = ColAmber
+											dotBg = ColAmberBg
+										}
+										ui.Row().Style(s.Width(20), s.Height(20), s.Radius(999), s.Background(dotBg), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+											ui.Box().Style(s.Width(7), s.Height(7), s.Radius(999), s.Background(dotCol))
+										})
+										ui.Column().Style(s.Gap(1)).Children(func() {
+											ui.Text(shortEndpointName(c.ID, c.Title)).Style(BodyMed)
+											ui.Text(endpointRoleHint(c.ID)).Style(Faint)
+										})
+									})
+
+									// Real status badge
+									statusKind := PillNeutral
+									switch c.Status {
+									case "ready":
+										statusKind = PillGreen
+									case "warning":
+										statusKind = PillAmber
 									}
-									ui.Row().Style(s.Width(20), s.Height(20), s.Radius(999), s.Background(dotBg), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-										ui.Box().Style(s.Width(7), s.Height(7), s.Radius(999), s.Background(dotCol))
+									if c.StatusText != "" {
+										Pill(c.StatusText, statusKind, c.Status != "disabled")
+									}
+
+									// URL Pill Container
+									ui.Row().Style(
+										Grow1,
+										s.Padding(6, 11),
+										s.Radius(8),
+										s.Background(ColSubtle),
+										s.Align(s.Center),
+									).Children(func() {
+										ui.Text(func() string {
+											return maskEndpointURL(c.ID, c.URL, st.RevealSecrets.Get())
+										}).Style(MonoSmall, Grow1, s.SingleLine(true))
 									})
-									ui.Column().Style(s.Gap(1)).Children(func() {
-										ui.Text(shortEndpointName(c.ID, c.Title)).Style(BodyMed)
-										ui.Text(endpointRoleHint(c.ID)).Style(Faint)
+
+									// In-place feedback copy buttons
+									ui.Row().Style(RowGap6).Children(func() {
+										CopyBtn(
+											IconCopy,
+											"复制",
+											"复制接口地址",
+											BtnGhost,
+											func() string { return c.URL },
+											"已复制 "+shortEndpointName(c.ID, c.Title)+" 地址",
+										)
+										CopyBtn(
+											IconTerminal,
+											"curl",
+											"复制 curl 测试命令",
+											BtnSubtle,
+											func() string { return c.ExampleCurl },
+											"已复制 curl 命令",
+										)
 									})
 								})
 
-								// URL Pill Container
-								ui.Row().Style(
-									Grow1,
-									s.Padding(6, 11),
-									s.Radius(8),
-									s.Background(ColSubtle),
-									s.Align(s.Center),
-								).Children(func() {
-									ui.Text(func() string {
-										return maskEndpointURL(c.ID, c.URL, st.RevealSecrets.Get())
-									}).Style(MonoSmall, Grow1, s.SingleLine(true))
-								})
+								// Topology Sub-row: Backing Engines + Callable Models + Instant Decision CPU/GPU Toggle
+								if c.Enabled && (len(c.Backends) > 0 || len(c.Models) > 0) {
+									ui.Row().Style(s.Width(s.Fill), s.Padding(0, 0, 0, 30), s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
+										if len(c.Backends) > 0 {
+											ui.Text("引擎：" + strings.Join(c.Backends, "  +  ")).Style(Faint)
+										}
+										if len(c.Models) > 0 {
+											ui.Text("·").Style(Faint)
+											maxShow := min(len(c.Models), 6)
+											for _, mp := range c.Models[:maxShow] {
+												mItem := mp
+												chipLabel := mItem.ID
+												if idx := strings.LastIndex(chipLabel, "/"); idx >= 0 && len(chipLabel) > 34 {
+													chipLabel = chipLabel[idx+1:]
+												}
+												if mItem.Running {
+													if mItem.VRAMUsedMB > 0 {
+														chipLabel += fmt.Sprintf(" · GPU %.1fG", float64(mItem.VRAMUsedMB)/1024.0)
+													} else if mItem.Device != "" {
+														chipLabel += " · " + mItem.Device
+													} else {
+														chipLabel += " · 运行中"
+													}
+												}
+												btnStyle := BtnChip
+												if mItem.Running {
+													btnStyle = s.Of(BtnChip, s.Background(ColGreenBg), s.BorderColor(ColGreenBorder), s.TextColor(ColGreen))
+												}
+												tip := fmt.Sprintf("点击复制 model 参数：%s（%s · %s）", mItem.ID, mItem.ProviderName, mItem.RoleHint)
+												CopyBtn(IconCopy, chipLabel, tip, btnStyle, func() string { return mItem.ID }, "已复制模型名 "+mItem.ID)
+											}
+											if len(c.Models) > maxShow {
+												ui.Text(fmt.Sprintf("+%d 个", len(c.Models)-maxShow)).Style(Faint)
+											}
+										} else if c.ID == "openai" {
+											IconBtn(IconBox, "去模型页选择开启的模型", s.Of(BtnSoftAccent, s.Padding(3, 9), s.FontSize(11)), func() {
+												nav.GoModels()
+											}).Tooltip("前往模型页勾选要对外开放到 /v1 的模型")
+										}
+										// Instant CPU / GPU toggle & unset for System One decision model right in Overview!
+										if c.ID == "decision" && c.DecisionCanToggleGPU {
+											nextForceCPU := c.DecisionGPU
+											toggleLabel := "切到 GPU"
+											toggleIcon := IconZap
+											if c.DecisionGPU {
+												toggleLabel = "切回 CPU"
+												toggleIcon = IconCpu
+											}
+											IconBtn(toggleIcon, toggleLabel, s.Of(BtnSoftAccent, s.Padding(3, 9), s.FontSize(11)), func() {
+												if err := mgr.SetDecisionDevice(nextForceCPU); err != nil {
+													nav.Toast(ToastError, "切换设备失败", err.Error())
+													return
+												}
+												if nextForceCPU {
+													nav.Toast(ToastSuccess, "决策模型已切回纯 CPU", "0 显存占用，绕过 GPU 并发锁")
+												} else {
+													nav.Toast(ToastSuccess, "决策模型已切至 GPU", "将通过 Ollama GPU 加速并遵守并发锁")
+												}
+												RefreshOverviewStats(mgr, st, post)
+											}).Tooltip("即时切换 System One 决策模型的执行设备（CPU / GPU）")
 
-								// In-place feedback copy buttons
-								ui.Row().Style(RowGap6).Children(func() {
-									CopyBtn(
-										IconCopy,
-										"复制",
-										"复制接口地址",
-										BtnGhost,
-										func() string { return c.URL },
-										"已复制 "+shortEndpointName(c.ID, c.Title)+" 地址",
-									)
-									CopyBtn(
-										IconTerminal,
-										"curl",
-										"复制 curl 测试命令",
-										BtnSubtle,
-										func() string { return c.ExampleCurl },
-										"已复制 curl 命令",
-									)
-								})
+											IconBtn(IconX, "取消决策", s.Of(BtnSubtle, s.Padding(3, 8), s.FontSize(11)), func() {
+												if err := mgr.ClearDecisionModel(); err != nil {
+													nav.Toast(ToastError, "取消失败", err.Error())
+													return
+												}
+												nav.Toast(ToastInfo, "已取消决策模型绑定", "System One 已恢复为内置 CPU 规则引擎")
+												RefreshOverviewStats(mgr, st, post)
+											}).Tooltip("取消当前决策模型绑定")
+										}
+									})
+								}
 							})
 						}
 					})

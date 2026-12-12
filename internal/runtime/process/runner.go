@@ -6,11 +6,8 @@ import (
 	"archive/zip"
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -211,121 +208,6 @@ func assignProcessToJob(job windows.Handle, pid int) error {
 	}
 	defer windows.CloseHandle(hProc)
 	return windows.AssignProcessToJobObject(job, hProc)
-}
-
-// DownloadFile downloads url to destPath with resume support and optional SHA256 verification.
-func DownloadFile(ctx context.Context, rawURL, destPath, expectedSHA256 string, progress ProgressFunc) error {
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return err
-	}
-	partPath := destPath + ".part"
-	var offset int64
-	if st, err := os.Stat(partPath); err == nil {
-		offset = st.Size()
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		offset = 0
-		_ = os.Remove(partPath)
-		return DownloadFile(ctx, rawURL, destPath, expectedSHA256, progress)
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
-	}
-
-	flags := os.O_CREATE | os.O_WRONLY
-	if resp.StatusCode == http.StatusPartialContent && offset > 0 {
-		flags |= os.O_APPEND
-	} else {
-		offset = 0
-		flags |= os.O_TRUNC
-	}
-
-	f, err := os.OpenFile(partPath, flags, 0o644)
-	if err != nil {
-		return err
-	}
-
-	total := resp.ContentLength
-	if total > 0 && offset > 0 {
-		total += offset
-	}
-	written := offset
-	buf := make([]byte, 64*1024)
-	lastReport := time.Time{}
-
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := f.Write(buf[:n]); wErr != nil {
-				_ = f.Close()
-				return wErr
-			}
-			written += int64(n)
-			if progress != nil && time.Since(lastReport) >= 200*time.Millisecond {
-				lastReport = time.Now()
-				pct := 0.0
-				if total > 0 {
-					pct = float64(written) * 100.0 / float64(total)
-				}
-				progress("downloading", pct, fmt.Sprintf("下载中 %.1f MB / %.1f MB", float64(written)/(1024*1024), float64(total)/(1024*1024)))
-			}
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			_ = f.Close()
-			return rErr
-		}
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	if expectedSHA256 != "" {
-		if err := verifySHA256(partPath, expectedSHA256); err != nil {
-			_ = os.Remove(partPath)
-			return err
-		}
-	}
-
-	if progress != nil {
-		progress("downloading", 100, "下载完成")
-	}
-	_ = os.Remove(destPath)
-	return os.Rename(partPath, destPath)
-}
-
-func verifySHA256(path, expected string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
-	}
-	got := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(got, strings.TrimSpace(expected)) {
-		return fmt.Errorf("SHA256 校验失败: got %s, want %s", got, expected)
-	}
-	return nil
 }
 
 // ExtractZip extracts zipPath safely into destDir with Zip-Slip protection.

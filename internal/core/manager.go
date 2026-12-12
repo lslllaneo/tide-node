@@ -57,13 +57,46 @@ type HealthResponse struct {
 
 // ProviderStatusCard is a UI-friendly snapshot of a single provider.
 type ProviderStatusCard struct {
-	Meta         providers.ProviderMeta
-	Enabled      bool
-	Env          providers.EnvReport
-	Health       providers.HealthStatus
-	Version      string
-	HasModels    bool
-	CanUpgrade   bool
+	Meta       providers.ProviderMeta
+	Enabled    bool
+	Env        providers.EnvReport
+	Health     providers.HealthStatus
+	Version    string
+	HasModels  bool
+	CanUpgrade bool
+	PublicPath string // Exposed LAN gateway path, e.g. "/v1/*", "/v1/systemone"
+	ModelCount int    // Number of locally installed models or caches
+}
+
+// ActiveModelEntry represents a model currently resident in GPU VRAM or system RAM.
+type ActiveModelEntry struct {
+	ProviderID   string
+	ProviderName string
+	ModelName    string
+	Device       string // "GPU" | "CPU"
+	VRAMUsedMB   uint64
+	Unloadable   bool
+}
+
+// ExposedModelPill describes a callable model or active binding exposed under a gateway endpoint.
+type ExposedModelPill struct {
+	ID           string // Exact model parameter to copy into API clients
+	ProviderID   string
+	ProviderName string
+	Running      bool   // Currently loaded in VRAM/RAM
+	Device       string // "GPU" | "CPU" | ""
+	VRAMUsedMB   uint64
+	RoleHint     string // Short lifecycle hint, e.g. "按需加载" | "按需切换" | "内置规则"
+}
+
+// OverviewSnapshot aggregates live provider cards, real endpoint topology, active loaded models, and metrics.
+type OverviewSnapshot struct {
+	Cards        []ProviderStatusCard
+	Endpoints    []EndpointCard
+	ActiveModels []ActiveModelEntry
+	Metrics      GatewayMetrics
+	OnlineCount  int
+	TotalCount   int
 }
 
 // GatewayMetrics aggregates lightweight lock-free request counts for the Overview dashboard.
@@ -101,13 +134,19 @@ type ProbeResult struct {
 
 // EndpointCard represents a copy-ready consumer integration card for the UI.
 type EndpointCard struct {
-	ID          string
-	Title       string
-	Subtitle    string
-	URL         string
-	AuthHeader  string
-	ExampleCurl string
-	Enabled     bool
+	ID                   string
+	Title                string
+	Subtitle             string
+	URL                  string
+	AuthHeader           string
+	ExampleCurl          string
+	Enabled              bool
+	Status               string             // "ready" | "warning" | "disabled"
+	StatusText           string             // e.g. "在线可用" | "引擎未启动" | "待下载模型" | "已停用"
+	Backends             []string           // e.g. ["Ollama · 在线", "LookAtMyQuant · 按需切换"]
+	Models               []ExposedModelPill // Callable models / active bindings under this endpoint
+	DecisionGPU          bool               // For decision card: true when running on GPU
+	DecisionCanToggleGPU bool               // For decision card: true when an Ollama model is bound
 }
 
 // EnvCheckSummary aggregates system diagnostics for the onboarding wizard.
@@ -130,6 +169,7 @@ type Manager struct {
 	logs      *RingLog
 	gpu       *GPUMonitor
 	scheduler *Scheduler
+	downloads *DownloadQueue
 
 	gwMu sync.RWMutex
 	gw   GatewayController
@@ -179,8 +219,19 @@ func NewManager(cfgPath string, cfg *config.Config, catalog *config.Catalog, reg
 		activeOps:  make(map[string]context.CancelFunc),
 	}
 	m.scheduler = NewScheduler(m)
+	m.downloads = NewDownloadQueue(m)
 	return m
 }
+
+// Download queue pass-through methods for multi-model queued downloads with pause/resume/cancel.
+func (m *Manager) EnqueueModelDownload(providerID, modelID string) (DownloadTask, bool) {
+	return m.downloads.Enqueue(providerID, modelID)
+}
+func (m *Manager) PauseModelDownload(taskID string) bool  { return m.downloads.Pause(taskID) }
+func (m *Manager) ResumeModelDownload(taskID string) bool { return m.downloads.Resume(taskID) }
+func (m *Manager) CancelModelDownload(taskID string) bool { return m.downloads.Cancel(taskID) }
+func (m *Manager) ClearFinishedDownloads()                { m.downloads.ClearFinished() }
+func (m *Manager) DownloadTasks() []DownloadTask          { return m.downloads.Snapshot() }
 
 func (m *Manager) registerOp(key string, parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
@@ -259,6 +310,211 @@ func (m *Manager) NodeStateString() string {
 func (m *Manager) HealthJSON(ctx context.Context) (string, any) {
 	payload := m.HealthPayload(ctx)
 	return string(payload.Status), payload
+}
+
+// modelIDMatches checks whether a requested API model identifier refers to a configured model ID,
+// normalizing case, Ollama ":latest" tags, HuggingFace "--" dir separators, and short repo names.
+func modelIDMatches(configured, requested string) bool {
+	c := strings.ToLower(strings.TrimSpace(configured))
+	r := strings.ToLower(strings.TrimSpace(requested))
+	if c == "" || r == "" {
+		return false
+	}
+	if c == r {
+		return true
+	}
+	cBase := strings.TrimSuffix(c, ":latest")
+	rBase := strings.TrimSuffix(r, ":latest")
+	if cBase == rBase {
+		return true
+	}
+	cSlash := strings.Replace(c, "--", "/", 1)
+	rSlash := strings.Replace(r, "--", "/", 1)
+	if cSlash == rSlash {
+		return true
+	}
+	if _, cShort, ok := strings.Cut(cSlash, "/"); ok && cShort != "" && cShort == rSlash {
+		return true
+	}
+	if _, rShort, ok := strings.Cut(rSlash, "/"); ok && rShort != "" && rShort == cSlash {
+		return true
+	}
+	return false
+}
+
+// IsModelExposed returns true when the user has explicitly enabled modelID for external /v1/* access.
+func (m *Manager) IsModelExposed(providerID, modelID string) bool {
+	cfg := m.Config()
+	var list []string
+	switch providerID {
+	case "ollama":
+		list = cfg.Providers.Ollama.ExposedModels
+	case "lamq":
+		list = cfg.Providers.LAMQ.ExposedModels
+	default:
+		return false
+	}
+	for _, item := range list {
+		if modelIDMatches(item, modelID) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsLLMModelExposed satisfies gateway.LLMModelBridge.
+func (m *Manager) IsLLMModelExposed(providerID, modelID string) bool {
+	if !m.IsProviderEnabled(providerID) {
+		return false
+	}
+	return m.IsModelExposed(providerID, modelID)
+}
+
+// SetModelExposed explicitly enables or disables a downloaded model for external /v1/* exposure.
+// Turning a model off also immediately evicts it from VRAM/RAM if currently loaded.
+func (m *Manager) SetModelExposed(ctx context.Context, providerID, modelID string, exposed bool) error {
+	name := strings.TrimSpace(modelID)
+	if name == "" {
+		return fmt.Errorf("模型名称不能为空")
+	}
+	updateSlice := func(cur []string) []string {
+		next := make([]string, 0, len(cur)+1)
+		for _, item := range cur {
+			if !modelIDMatches(item, name) {
+				next = append(next, item)
+			}
+		}
+		if exposed {
+			next = append(next, name)
+		}
+		return next
+	}
+	if err := m.UpdateConfig(func(c *config.Config) {
+		switch providerID {
+		case "ollama":
+			c.Providers.Ollama.ExposedModels = updateSlice(c.Providers.Ollama.ExposedModels)
+		case "lamq":
+			c.Providers.LAMQ.ExposedModels = updateSlice(c.Providers.LAMQ.ExposedModels)
+			if exposed && strings.TrimSpace(c.Providers.LAMQ.Model) == "" {
+				c.Providers.LAMQ.Model = name
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	if !exposed {
+		_ = m.UnloadModel(ctx, providerID, name)
+		m.Log(LogInfo, providerID, fmt.Sprintf("已关闭模型对外服务: %s", name))
+	} else {
+		m.Log(LogInfo, providerID, fmt.Sprintf("已开启模型对外服务: %s", name))
+	}
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: providerID})
+	return nil
+}
+
+// LocalLLMModels satisfies gateway.LLMModelBridge by returning locally downloaded & user-enabled
+// model IDs for on-demand single-model engines (e.g. LookAtMyQuant).
+func (m *Manager) LocalLLMModels(ctx context.Context, providerID string) []string {
+	if !m.IsProviderEnabled(providerID) {
+		return nil
+	}
+	p, ok := m.registry.Get(providerID)
+	if !ok {
+		return nil
+	}
+	// Only inject on-disk models for engines that load a single model per process on demand.
+	if _, isOnDemand := p.(providers.OnDemandModelLoader); !isOnDemand {
+		return nil
+	}
+	mm, ok := p.(providers.ModelManager)
+	if !ok {
+		return nil
+	}
+	models, err := mm.ListModels(ctx)
+	if err != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(models))
+	for _, item := range models {
+		if strings.TrimSpace(item.Name) != "" && m.IsModelExposed(providerID, item.Name) {
+			ids = append(ids, item.Name)
+		}
+	}
+	return ids
+}
+
+// EnsureLLMModelReady satisfies gateway.LLMModelBridge by triggering transparent on-demand
+// model switching/loading for providers implementing OnDemandModelLoader.
+func (m *Manager) EnsureLLMModelReady(ctx context.Context, providerID, modelID string) error {
+	if !m.IsProviderEnabled(providerID) {
+		return fmt.Errorf("引擎 %s 未启用", providerID)
+	}
+	p, ok := m.registry.Get(providerID)
+	if !ok {
+		return fmt.Errorf("未找到引擎: %s", providerID)
+	}
+	loader, ok := p.(providers.OnDemandModelLoader)
+	if !ok {
+		return nil
+	}
+	if err := loader.EnsureModelLoaded(ctx, modelID); err != nil {
+		return err
+	}
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: providerID})
+	return nil
+}
+
+// UnloadModel evicts a single loaded model from VRAM/RAM if supported by the provider.
+func (m *Manager) UnloadModel(ctx context.Context, providerID, modelID string) error {
+	p, ok := m.registry.Get(providerID)
+	if !ok {
+		return fmt.Errorf("未找到引擎: %s", providerID)
+	}
+	var err error
+	if unloader, ok := p.(providers.ModelUnloader); ok {
+		err = unloader.UnloadModel(ctx, modelID)
+	} else {
+		err = p.UnloadVRAM(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	m.Log(LogInfo, providerID, fmt.Sprintf("已卸载运行中模型: %s", modelID))
+	if m.uiActive.Load() > 0 {
+		m.SampleGPUAndPublish()
+	}
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: providerID})
+	return nil
+}
+
+// SetDecisionDevice toggles whether the System One decision engine enforces CPU-only execution
+// (forceCPU=true -> 0 VRAM & bypasses GPU semaphore; forceCPU=false -> Ollama GPU & respects GPU lock).
+func (m *Manager) SetDecisionDevice(forceCPU bool) error {
+	if err := m.UpdateConfig(func(c *config.Config) {
+		c.Providers.Decision.ForceCPU = forceCPU
+	}); err != nil {
+		return err
+	}
+	modeLabel := "纯 CPU (0 显存)"
+	if !forceCPU {
+		modeLabel = "GPU 自动调度"
+	}
+	m.Log(LogInfo, "decision", "已切换 System One 决策执行设备 -> "+modeLabel)
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: "decision"})
+	return nil
+}
+
+// ClearDecisionModel unbinds any Ollama model from System One and returns to built-in CPU heuristics.
+func (m *Manager) ClearDecisionModel() error {
+	if err := m.UpdateConfig(func(c *config.Config) {
+		c.Providers.Decision.Model = ""
+		c.Providers.Decision.Mode = "auto"
+	}); err != nil {
+		return err
+	}
+	m.Log(LogInfo, "decision", "已取消 System One 决策模型绑定，切回内置 CPU 规则引擎")
+	m.bus.Publish(Event{Type: EventProviderUpdated, Provider: "decision"})
+	return nil
 }
 
 func (m *Manager) StateWithReason() (NodeState, string) {
@@ -636,6 +892,9 @@ func (m *Manager) Shutdown(ctx context.Context) {
 		return
 	}
 	m.setState(StateShuttingDown, "节点正在优雅下线")
+	if m.downloads != nil {
+		m.downloads.Stop()
+	}
 	m.scheduler.Stop()
 	m.stopGPUPoller()
 	m.rootCancel()
@@ -894,6 +1153,27 @@ func (m *Manager) DeleteModel(ctx context.Context, providerID, modelID string) e
 	}
 	err := mm.DeleteModel(ctx, modelID)
 	if err == nil {
+		_ = m.UpdateConfig(func(c *config.Config) {
+			filterOut := func(cur []string) []string {
+				out := make([]string, 0, len(cur))
+				for _, item := range cur {
+					if !modelIDMatches(item, modelID) {
+						out = append(out, item)
+					}
+				}
+				return out
+			}
+			switch providerID {
+			case "ollama":
+				c.Providers.Ollama.ExposedModels = filterOut(c.Providers.Ollama.ExposedModels)
+				if modelIDMatches(c.Providers.Decision.Model, modelID) {
+					c.Providers.Decision.Model = ""
+					c.Providers.Decision.Mode = "auto"
+				}
+			case "lamq":
+				c.Providers.LAMQ.ExposedModels = filterOut(c.Providers.LAMQ.ExposedModels)
+			}
+		})
 		m.Log(LogInfo, providerID, fmt.Sprintf("已删除模型 %s", modelID))
 		m.bus.Publish(Event{Type: EventProviderUpdated, Provider: providerID})
 	}
@@ -1016,59 +1296,378 @@ func (m *Manager) HealthPayload(ctx context.Context) HealthResponse {
 	}
 }
 
-// ProviderCards builds status snapshots for the UI Engines page.
+func publicPathForProvider(id string) string {
+	switch id {
+	case "ollama", "lamq":
+		return "/v1/*"
+	case "decision":
+		return "/v1/systemone"
+	case "immich_ml":
+		return "/immich/{key}/*"
+	case "vision":
+		return "/v1/vision/analyze"
+	case "whisper":
+		return "/v1/audio/transcriptions"
+	default:
+		return "/"
+	}
+}
+
+// ProviderCards builds status snapshots for the UI Engines page concurrently.
 func (m *Manager) ProviderCards(ctx context.Context) []ProviderStatusCard {
 	all := m.registry.All()
-	cards := make([]ProviderStatusCard, 0, len(all))
-	for _, p := range all {
-		meta := p.Meta()
-		eCtx, cancelE := context.WithTimeout(ctx, 2*time.Second)
-		env := p.CheckEnv(eCtx)
-		cancelE()
+	cards := make([]ProviderStatusCard, len(all))
+	var wg sync.WaitGroup
+	for i, p := range all {
+		wg.Add(1)
+		go func(idx int, prov providers.Provider) {
+			defer wg.Done()
+			meta := prov.Meta()
+			eCtx, cancelE := context.WithTimeout(ctx, 2*time.Second)
+			env := prov.CheckEnv(eCtx)
+			cancelE()
 
-		hCtx, cancelH := context.WithTimeout(ctx, 1500*time.Millisecond)
-		health := p.Health(hCtx)
-		cancelH()
+			hCtx, cancelH := context.WithTimeout(ctx, 1500*time.Millisecond)
+			health := prov.Health(hCtx)
+			cancelH()
 
-		_, hasModels := p.(providers.ModelManager)
-		vp, canUpgrade := p.(providers.VersionedProvider)
-		ver := health.Version
-		if ver == "" && canUpgrade {
-			vCtx, cancelV := context.WithTimeout(ctx, 1200*time.Millisecond)
-			ver = vp.CurrentVersion(vCtx)
-			cancelV()
-		}
-		cards = append(cards, ProviderStatusCard{
-			Meta:       meta,
-			Enabled:    m.IsProviderEnabled(meta.ID),
-			Env:        env,
-			Health:     health,
-			Version:    ver,
-			HasModels:  hasModels,
-			CanUpgrade: canUpgrade,
-		})
+			mm, hasModels := prov.(providers.ModelManager)
+			modelCount := 0
+			if hasModels && (health.Online || meta.ID != "ollama") {
+				mCtx, cancelM := context.WithTimeout(ctx, 1500*time.Millisecond)
+				if list, err := mm.ListModels(mCtx); err == nil {
+					modelCount = len(list)
+				}
+				cancelM()
+			}
+
+			vp, canUpgrade := prov.(providers.VersionedProvider)
+			ver := health.Version
+			if ver == "" && canUpgrade {
+				vCtx, cancelV := context.WithTimeout(ctx, 1200*time.Millisecond)
+				ver = vp.CurrentVersion(vCtx)
+				cancelV()
+			}
+			cards[idx] = ProviderStatusCard{
+				Meta:       meta,
+				Enabled:    m.IsProviderEnabled(meta.ID),
+				Env:        env,
+				Health:     health,
+				Version:    ver,
+				HasModels:  hasModels,
+				CanUpgrade: canUpgrade,
+				PublicPath: publicPathForProvider(meta.ID),
+				ModelCount: modelCount,
+			}
+		}(i, p)
 	}
+	wg.Wait()
 	return cards
 }
 
-// Endpoints returns ready-to-copy consumer integration cards for the Overview page & Wizard.
-func (m *Manager) Endpoints() []EndpointCard {
+// OverviewSnapshot collects live engine health, active resident models, and real-time endpoint topology
+// in a single concurrent pass for the Overview dashboard.
+func (m *Manager) OverviewSnapshot(ctx context.Context) OverviewSnapshot {
+	cards := m.ProviderCards(ctx)
+	cardByID := make(map[string]ProviderStatusCard, len(cards))
+	onlineCount := 0
+	for _, c := range cards {
+		cardByID[c.Meta.ID] = c
+		if c.Health.Online {
+			onlineCount++
+		}
+	}
+
+	var ollamaModels, lamqModels []providers.ModelInfo
+	var wg sync.WaitGroup
+	if p, ok := m.registry.Get("ollama"); ok {
+		if mm, ok := p.(providers.ModelManager); ok && cardByID["ollama"].Health.Online {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				defer cancel()
+				ollamaModels, _ = mm.ListModels(lCtx)
+			}()
+		}
+	}
+	if p, ok := m.registry.Get("lamq"); ok {
+		if mm, ok := p.(providers.ModelManager); ok {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				defer cancel()
+				lamqModels, _ = mm.ListModels(lCtx)
+			}()
+		}
+	}
+	wg.Wait()
+
 	cfg := m.Config()
+
+	// Collect all currently loaded (active resident) models across engines.
+	var activeModels []ActiveModelEntry
+	for _, om := range ollamaModels {
+		if !om.LoadedVRAM {
+			continue
+		}
+		dev := "GPU"
+		if om.VRAMUsedMB == 0 {
+			dev = "CPU"
+		}
+		activeModels = append(activeModels, ActiveModelEntry{
+			ProviderID:   "ollama",
+			ProviderName: "Ollama",
+			ModelName:    om.Name,
+			Device:       dev,
+			VRAMUsedMB:   om.VRAMUsedMB,
+			Unloadable:   true,
+		})
+	}
+	lamqDev := "GPU"
+	if strings.EqualFold(cfg.Providers.LAMQ.Device, "cpu") {
+		lamqDev = "CPU"
+	}
+	for _, lm := range lamqModels {
+		if !lm.LoadedVRAM {
+			continue
+		}
+		activeModels = append(activeModels, ActiveModelEntry{
+			ProviderID:   "lamq",
+			ProviderName: "LookAtMyQuant",
+			ModelName:    lm.Name,
+			Device:       lamqDev,
+			VRAMUsedMB:   lm.VRAMUsedMB,
+			Unloadable:   true,
+		})
+	}
+
+	endpoints := m.buildEndpoints(cfg, cardByID, ollamaModels, lamqModels, true)
+
+	return OverviewSnapshot{
+		Cards:        cards,
+		Endpoints:    endpoints,
+		ActiveModels: activeModels,
+		Metrics:      m.Metrics(),
+		OnlineCount:  onlineCount,
+		TotalCount:   len(cards),
+	}
+}
+
+// Endpoints returns ready-to-copy consumer integration cards (fast synchronous fallback from config).
+func (m *Manager) Endpoints() []EndpointCard {
+	return m.buildEndpoints(m.Config(), nil, nil, nil, false)
+}
+
+func (m *Manager) buildEndpoints(
+	cfg *config.Config,
+	cards map[string]ProviderStatusCard,
+	ollamaModels []providers.ModelInfo,
+	lamqModels []providers.ModelInfo,
+	live bool,
+) []EndpointCard {
 	ip := PrimaryLANIP()
 	port := cfg.ListenPort()
 	base := fmt.Sprintf("http://%s:%s", ip, port)
 
+	cardOnline := func(id string) bool {
+		if !live || cards == nil {
+			return false
+		}
+		return cards[id].Health.Online
+	}
+
+	// 1. Unified OpenAI /v1 endpoint (only exposes models explicitly enabled by the user)
+	ollamaEn := cfg.Providers.Ollama.Enabled
+	lamqEn := cfg.Providers.LAMQ.Enabled
+	llmEnabled := ollamaEn || lamqEn
 	var llmBackends []string
-	if cfg.Providers.Ollama.Enabled {
-		llmBackends = append(llmBackends, "Ollama")
+	var llmPills []ExposedModelPill
+	totalDownloadedLLM := 0
+	if ollamaEn {
+		exposedOllama := 0
+		for _, om := range ollamaModels {
+			totalDownloadedLLM++
+			if !m.IsModelExposed("ollama", om.Name) {
+				continue
+			}
+			exposedOllama++
+			dev := ""
+			if om.LoadedVRAM {
+				if om.VRAMUsedMB > 0 {
+					dev = "GPU"
+				} else {
+					dev = "CPU"
+				}
+			}
+			llmPills = append(llmPills, ExposedModelPill{
+				ID:           om.Name,
+				ProviderID:   "ollama",
+				ProviderName: "Ollama",
+				Running:      om.LoadedVRAM,
+				Device:       dev,
+				VRAMUsedMB:   om.VRAMUsedMB,
+				RoleHint:     "已开启 · 按需加载",
+			})
+		}
+		if live {
+			if cardOnline("ollama") {
+				llmBackends = append(llmBackends, fmt.Sprintf("Ollama · 在线（已开启 %d/%d 模型）", exposedOllama, len(ollamaModels)))
+			} else {
+				llmBackends = append(llmBackends, "Ollama · 未启动")
+			}
+		} else {
+			llmBackends = append(llmBackends, fmt.Sprintf("Ollama（已开启 %d 模型）", len(cfg.Providers.Ollama.ExposedModels)))
+		}
 	}
-	if cfg.Providers.LAMQ.Enabled {
-		llmBackends = append(llmBackends, "LookAtMyQuant")
+	if lamqEn {
+		lamqDev := "GPU"
+		if strings.EqualFold(cfg.Providers.LAMQ.Device, "cpu") {
+			lamqDev = "CPU"
+		}
+		exposedLAMQ := 0
+		for _, lm := range lamqModels {
+			totalDownloadedLLM++
+			if !m.IsModelExposed("lamq", lm.Name) {
+				continue
+			}
+			exposedLAMQ++
+			dev := ""
+			if lm.LoadedVRAM {
+				dev = lamqDev
+			}
+			llmPills = append(llmPills, ExposedModelPill{
+				ID:           lm.Name,
+				ProviderID:   "lamq",
+				ProviderName: "LookAtMyQuant",
+				Running:      lm.LoadedVRAM,
+				Device:       dev,
+				RoleHint:     "已开启 · 按需切换",
+			})
+		}
+		if live {
+			if cardOnline("lamq") {
+				llmBackends = append(llmBackends, fmt.Sprintf("LookAtMyQuant · 在线（已开启 %d/%d 模型）", exposedLAMQ, len(lamqModels)))
+			} else if exposedLAMQ > 0 {
+				llmBackends = append(llmBackends, fmt.Sprintf("LookAtMyQuant · 按需待命（已开启 %d/%d 模型）", exposedLAMQ, len(lamqModels)))
+			} else if len(lamqModels) > 0 {
+				llmBackends = append(llmBackends, fmt.Sprintf("LookAtMyQuant · 未开启模型（本地 %d 个）", len(lamqModels)))
+			} else {
+				llmBackends = append(llmBackends, "LookAtMyQuant · 待下载模型")
+			}
+		} else {
+			llmBackends = append(llmBackends, fmt.Sprintf("LookAtMyQuant（已开启 %d 模型）", len(cfg.Providers.LAMQ.ExposedModels)))
+		}
 	}
-	llmSubtitle := "供内网 AI 工具、OpenWebUI、自建媒体工具调用（按 model 自动路由到对应推理引擎）"
+
+	llmStatus, llmStatusText := "disabled", "已停用"
+	if llmEnabled {
+		if !live {
+			llmStatus, llmStatusText = "ready", "已启用"
+		} else if cardOnline("ollama") || cardOnline("lamq") || (lamqEn && len(lamqModels) > 0) {
+			if len(llmPills) == 0 {
+				if totalDownloadedLLM > 0 {
+					llmStatus, llmStatusText = "warning", "在线 · 未开启模型"
+				} else {
+					llmStatus, llmStatusText = "warning", "在线 · 待下载模型"
+				}
+			} else {
+				llmStatus, llmStatusText = "ready", fmt.Sprintf("在线 · %d 个模型已开启", len(llmPills))
+			}
+		} else {
+			llmStatus, llmStatusText = "warning", "引擎未启动"
+		}
+	}
+
+	llmSubtitle := "统一 OpenAI 兼容入口，按请求 model 字段自动路由"
 	if len(llmBackends) > 0 {
-		llmSubtitle = fmt.Sprintf("统一聚合 %s，按请求 model 字段自动路由，/v1/models 合并展示全部模型", strings.Join(llmBackends, " + "))
+		llmSubtitle = strings.Join(llmBackends, "  +  ")
 	}
+
+	// 2. System One Decision endpoint
+	decCfg := cfg.Providers.Decision
+	decMode := strings.ToLower(strings.TrimSpace(decCfg.Mode))
+	decModel := strings.TrimSpace(decCfg.Model)
+	decUsesOllama := decMode == "ollama" || (decMode == "auto" && decModel != "")
+	decGPU := decUsesOllama && !decCfg.ForceCPU
+	decDevLabel := "CPU · 0 显存"
+	if decGPU {
+		decDevLabel = "GPU"
+	}
+	var decBackends []string
+	var decPills []ExposedModelPill
+	if decUsesOllama && decModel != "" {
+		decBackends = append(decBackends, fmt.Sprintf("Ollama 决策模型 · %s", decDevLabel))
+		running := false
+		var vram uint64
+		for _, om := range ollamaModels {
+			if strings.EqualFold(om.Name, decModel) && om.LoadedVRAM {
+				running = true
+				vram = om.VRAMUsedMB
+				break
+			}
+		}
+		dev := "CPU"
+		if decGPU {
+			dev = "GPU"
+		}
+		decPills = append(decPills, ExposedModelPill{
+			ID:           decModel,
+			ProviderID:   "decision",
+			ProviderName: "System One",
+			Running:      running,
+			Device:       dev,
+			VRAMUsedMB:   vram,
+			RoleHint:     "决策模型",
+		})
+	} else if decMode == "external" {
+		decBackends = append(decBackends, "外部二进制引擎 · CPU")
+	} else {
+		decBackends = append(decBackends, "内置 Go 规则引擎 · CPU")
+		decPills = append(decPills, ExposedModelPill{
+			ID:           "builtin-systemone-cpu",
+			ProviderID:   "decision",
+			ProviderName: "System One",
+			Running:      !live || cardOnline("decision"),
+			Device:       "CPU",
+			RoleHint:     "内置规则",
+		})
+	}
+	decStatus, decStatusText := "disabled", "已停用"
+	if decCfg.Enabled {
+		if !live {
+			decStatus, decStatusText = "ready", "已启用"
+		} else if cardOnline("decision") {
+			if decUsesOllama && decModel != "" && !cardOnline("ollama") {
+				decStatus, decStatusText = "warning", "依赖的 Ollama 未启动"
+			} else if decGPU {
+				decStatus, decStatusText = "ready", "在线 · GPU 模式"
+			} else {
+				decStatus, decStatusText = "ready", "在线 · CPU 模式"
+			}
+		} else {
+			decStatus, decStatusText = "warning", "引擎未启动"
+		}
+	}
+
+	// Helper for specialized single-purpose GPU providers (Immich / Vision / Whisper)
+	specStatus := func(id string, enabled bool) (string, string) {
+		if !enabled {
+			return "disabled", "已停用"
+		}
+		if !live {
+			return "ready", "已启用"
+		}
+		if cardOnline(id) {
+			return "ready", "在线可用"
+		}
+		return "warning", "引擎未启动"
+	}
+
+	immStatus, immStatusText := specStatus("immich_ml", cfg.Providers.ImmichML.Enabled)
+	visStatus, visStatusText := specStatus("vision", cfg.Providers.Vision.Enabled)
+	whiStatus, whiStatusText := specStatus("whisper", cfg.Providers.Whisper.Enabled)
 
 	return []EndpointCard{
 		{
@@ -1078,43 +1677,68 @@ func (m *Manager) Endpoints() []EndpointCard {
 			URL:         base + "/v1",
 			AuthHeader:  "Authorization: Bearer " + cfg.Gateway.BearerToken,
 			ExampleCurl: fmt.Sprintf(`curl %s/v1/models -H "Authorization: Bearer %s"`, base, cfg.Gateway.BearerToken),
-			Enabled:     cfg.Providers.Ollama.Enabled || cfg.Providers.LAMQ.Enabled,
+			Enabled:     llmEnabled,
+			Status:      llmStatus,
+			StatusText:  llmStatusText,
+			Backends:    llmBackends,
+			Models:      llmPills,
+		},
+		{
+			ID:                   "decision",
+			Title:                "System One 结构化决策接口",
+			Subtitle:             strings.Join(decBackends, " · "),
+			URL:                  base + "/v1/systemone",
+			AuthHeader:           "Authorization: Bearer " + cfg.Gateway.BearerToken,
+			ExampleCurl:          fmt.Sprintf(`curl -X POST %s/v1/systemone -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d "{\"state\":{\"filename\":\"shot.png\"},\"questions\":{\"is_shot\":{\"type\":\"bool\"}}}"`, base, cfg.Gateway.BearerToken),
+			Enabled:              decCfg.Enabled,
+			Status:               decStatus,
+			StatusText:           decStatusText,
+			Backends:             decBackends,
+			Models:               decPills,
+			DecisionGPU:          decGPU,
+			DecisionCanToggleGPU: decUsesOllama && decModel != "",
 		},
 		{
 			ID:          "immich",
 			Title:       "群晖 Immich 远程机器学习 (Remote ML)",
-			Subtitle:    "填入 Immich 管理后台 -> 机器学习 -> URL",
+			Subtitle:    "填入 Immich 管理后台 -> 机器学习 -> URL（按需加载人脸与 CLIP 模型）",
 			URL:         fmt.Sprintf("%s/immich/%s", base, cfg.Gateway.ImmichPathKey),
 			AuthHeader:  "路径密钥鉴权（已内嵌于 URL）",
 			ExampleCurl: fmt.Sprintf(`curl %s/immich/%s/ping`, base, cfg.Gateway.ImmichPathKey),
 			Enabled:     cfg.Providers.ImmichML.Enabled,
+			Status:      immStatus,
+			StatusText:  immStatusText,
+			Backends:    []string{"Immich ML · " + strings.ToUpper(cfg.Providers.ImmichML.Extra)},
 		},
 		{
 			ID:          "vision",
 			Title:       "视觉分析接口 (Vision ONNX)",
-			Subtitle:    "动漫角色标签、动漫人脸聚类向量与照片整图物体分类（支持多图 Batch）",
+			Subtitle:    "动漫角色标签、动漫人脸聚类与照片物体分类（按需加载）",
 			URL:         base + "/v1/vision/analyze",
 			AuthHeader:  "Authorization: Bearer " + cfg.Gateway.BearerToken,
 			ExampleCurl: fmt.Sprintf(`curl -X POST %s/v1/vision/analyze -H "Authorization: Bearer %s" -F "tasks=tags,anime_faces,objects" -F "images=@test.jpg"`, base, cfg.Gateway.BearerToken),
 			Enabled:     cfg.Providers.Vision.Enabled,
+			Status:      visStatus,
+			StatusText:  visStatusText,
+			Backends:    []string{"Vision · " + strings.ToUpper(cfg.Providers.Vision.Extra)},
+			Models: []ExposedModelPill{
+				{ID: cfg.Providers.Vision.TaggerModel, ProviderID: "vision", ProviderName: "Vision", RoleHint: "默认标签模型"},
+			},
 		},
 		{
 			ID:          "whisper",
 			Title:       "语音转字幕接口 (Whisper)",
-			Subtitle:    "兼容 OpenAI /v1/audio/transcriptions，支持 JSON / SRT / VTT 字幕输出",
+			Subtitle:    "兼容 OpenAI /v1/audio/transcriptions，支持 JSON / SRT / VTT",
 			URL:         base + "/v1/audio/transcriptions",
 			AuthHeader:  "Authorization: Bearer " + cfg.Gateway.BearerToken,
 			ExampleCurl: fmt.Sprintf(`curl -X POST %s/v1/audio/transcriptions -H "Authorization: Bearer %s" -F "file=@audio.mp3" -F "response_format=srt"`, base, cfg.Gateway.BearerToken),
 			Enabled:     cfg.Providers.Whisper.Enabled,
-		},
-		{
-			ID:          "decision",
-			Title:       "System One 结构化决策接口 (CPU)",
-			Subtitle:    "零显存占用，绕过 GPU 并发锁，支持布尔/单选/打分",
-			URL:         base + "/v1/systemone",
-			AuthHeader:  "Authorization: Bearer " + cfg.Gateway.BearerToken,
-			ExampleCurl: fmt.Sprintf(`curl -X POST %s/v1/systemone -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d "{\"state\":{\"filename\":\"shot.png\"},\"questions\":{\"is_shot\":{\"type\":\"bool\"}}}"`, base, cfg.Gateway.BearerToken),
-			Enabled:     cfg.Providers.Decision.Enabled,
+			Status:      whiStatus,
+			StatusText:  whiStatusText,
+			Backends:    []string{"Whisper · " + strings.ToUpper(cfg.Providers.Whisper.Extra)},
+			Models: []ExposedModelPill{
+				{ID: cfg.Providers.Whisper.Model, ProviderID: "whisper", ProviderName: "Whisper", RoleHint: "默认语音模型"},
+			},
 		},
 		{
 			ID:          "health",
@@ -1124,6 +1748,9 @@ func (m *Manager) Endpoints() []EndpointCard {
 			AuthHeader:  "无需密钥（局域网 IP 白名单）",
 			ExampleCurl: fmt.Sprintf(`curl %s/health`, base),
 			Enabled:     true,
+			Status:      "ready",
+			StatusText:  "常驻在线",
+			Backends:    []string{"内置网关"},
 		},
 	}
 }
@@ -1160,11 +1787,11 @@ func (m *Manager) ProbeSelf(ctx context.Context) (int, time.Duration, error) {
 	return r.Status, r.Latency, nil
 }
 
-// ProbeAll runs an end-to-end 4-route self-check against the local gateway port.
+// ProbeAll runs an end-to-end 6-route self-check against the local gateway port.
 func (m *Manager) ProbeAll(ctx context.Context) []ProbeResult {
 	cfg := m.Config()
 	base := fmt.Sprintf("http://127.0.0.1:%s", cfg.ListenPort())
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second}
 
 	run := func(id, name, method, path, authBearer string, body []byte) ProbeResult {
 		var bodyReader *bytes.Reader
@@ -1187,7 +1814,11 @@ func (m *Manager) ProbeAll(ctx context.Context) []ProbeResult {
 		resp, err := client.Do(req)
 		elapsed := time.Since(start)
 		if err != nil {
-			return ProbeResult{ID: id, Name: name, OK: false, Latency: elapsed, Detail: "连接失败"}
+			detail := "连接失败"
+			if strings.Contains(strings.ToLower(err.Error()), "timeout") || strings.Contains(strings.ToLower(err.Error()), "deadline") {
+				detail = "请求超时"
+			}
+			return ProbeResult{ID: id, Name: name, OK: false, Latency: elapsed, Detail: detail}
 		}
 		_ = resp.Body.Close()
 		ok := resp.StatusCode == http.StatusOK
@@ -1202,13 +1833,12 @@ func (m *Manager) ProbeAll(ctx context.Context) []ProbeResult {
 		return ProbeResult{ID: id, Name: name, OK: ok, Status: resp.StatusCode, Latency: elapsed, Detail: detail}
 	}
 
-	sysBody := []byte(`{"state":{"filename":"probe.png","has_exif_camera":false},"questions":{"ok":{"type":"bool","prompt":"probe"}}}`)
 	return []ProbeResult{
 		run("health", "网关 /health", http.MethodGet, "/health", "", nil),
 		run("openai", "统一 LLM /v1", http.MethodGet, "/v1/models", cfg.Gateway.BearerToken, nil),
 		run("immich", "Immich ML", http.MethodGet, "/immich/"+cfg.Gateway.ImmichPathKey+"/ping", "", nil),
 		run("vision", "Vision", http.MethodGet, "/v1/vision/health", cfg.Gateway.BearerToken, nil),
 		run("whisper", "Whisper", http.MethodGet, "/v1/audio/health", cfg.Gateway.BearerToken, nil),
-		run("decision", "System One", http.MethodPost, "/v1/systemone", cfg.Gateway.BearerToken, sysBody),
+		run("decision", "System One", http.MethodGet, "/v1/systemone/health", cfg.Gateway.BearerToken, nil),
 	}
 }

@@ -156,3 +156,226 @@ func TestGPUMonitorAndSystemHelpers(t *testing.T) {
 		t.Fatal("DetectLANIPs returned empty slice")
 	}
 }
+
+type stubLLMProvider struct {
+	stubProvider
+	models        []providers.ModelInfo
+	loadedModels  []string
+	unloadedModel string
+}
+
+func (s *stubLLMProvider) ListModels(context.Context) ([]providers.ModelInfo, error) {
+	return s.models, nil
+}
+func (s *stubLLMProvider) PullModel(context.Context, string, chan<- providers.Progress) error {
+	return nil
+}
+func (s *stubLLMProvider) DeleteModel(context.Context, string) error { return nil }
+func (s *stubLLMProvider) EnsureModelLoaded(_ context.Context, id string) error {
+	s.loadedModels = append(s.loadedModels, id)
+	return nil
+}
+func (s *stubLLMProvider) UnloadModel(_ context.Context, id string) error {
+	s.unloadedModel = id
+	return nil
+}
+
+func TestOverviewSnapshotDecisionDeviceAndOnDemandBridge(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Node.DataDir = filepath.Join(tmp, "data")
+	cfg.Providers.Ollama.Enabled = true
+	cfg.Providers.LAMQ.Enabled = true
+	cfg.Providers.Decision.Enabled = true
+	cfg.Providers.Decision.Mode = "ollama"
+	cfg.Providers.Decision.Model = "qwen3.5:0.8b"
+	cfg.Providers.Decision.ForceCPU = true
+
+	ollamaStub := &stubLLMProvider{
+		stubProvider: stubProvider{meta: providers.ProviderMeta{ID: "ollama", Name: "Ollama", Resource: providers.ResourceGPU}},
+		models: []providers.ModelInfo{
+			{Name: "qwen3.5:9b", SizeBytes: 6 << 30, LoadedVRAM: true, VRAMUsedMB: 6144},
+			{Name: "qwen3.5:0.8b", SizeBytes: 600 << 20, LoadedVRAM: false},
+		},
+	}
+	lamqStub := &stubLLMProvider{
+		stubProvider: stubProvider{meta: providers.ProviderMeta{ID: "lamq", Name: "LookAtMyQuant", Resource: providers.ResourceGPU}},
+		models: []providers.ModelInfo{
+			{Name: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB", SizeBytes: 14 << 30, LoadedVRAM: false},
+		},
+	}
+	decStub := &stubProvider{meta: providers.ProviderMeta{ID: "decision", Name: "System One", Resource: providers.ResourceCPU}}
+
+	reg := providers.NewRegistry()
+	_ = reg.Register(ollamaStub)
+	_ = reg.Register(lamqStub)
+	_ = reg.Register(decStub)
+
+	cat, _ := config.LoadCatalog()
+	mgr := NewManager(filepath.Join(tmp, "config.yaml"), cfg, cat, reg)
+
+	// 1. Before enabling any models, openai endpoint reports warning (0 exposed) and LocalLLMModels is empty
+	snap0 := mgr.OverviewSnapshot(context.Background())
+	for _, ep := range snap0.Endpoints {
+		if ep.ID == "openai" && (ep.Status != "warning" || len(ep.Models) != 0) {
+			t.Fatalf("expected openai warning with 0 exposed models initially, got %+v", ep)
+		}
+	}
+	if len(mgr.LocalLLMModels(context.Background(), "lamq")) != 0 {
+		t.Fatalf("expected 0 exposed lamq models before enabling")
+	}
+
+	// 2. Explicitly enable 1 Ollama model and 1 LAMQ model
+	if err := mgr.SetModelExposed(context.Background(), "ollama", "qwen3.5:9b", true); err != nil {
+		t.Fatalf("SetModelExposed ollama failed: %v", err)
+	}
+	if err := mgr.SetModelExposed(context.Background(), "lamq", "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB", true); err != nil {
+		t.Fatalf("SetModelExposed lamq failed: %v", err)
+	}
+
+	snap := mgr.OverviewSnapshot(context.Background())
+	if len(snap.ActiveModels) != 1 || snap.ActiveModels[0].ModelName != "qwen3.5:9b" || snap.ActiveModels[0].Device != "GPU" {
+		t.Fatalf("unexpected ActiveModels: %+v", snap.ActiveModels)
+	}
+	var openaiCard, decCard EndpointCard
+	for _, ep := range snap.Endpoints {
+		if ep.ID == "openai" {
+			openaiCard = ep
+		}
+		if ep.ID == "decision" {
+			decCard = ep
+		}
+	}
+	if openaiCard.Status != "ready" || len(openaiCard.Models) != 2 {
+		t.Fatalf("expected openai ready with 2 explicitly enabled models, got %+v", openaiCard)
+	}
+	if !decCard.DecisionCanToggleGPU || decCard.DecisionGPU {
+		t.Fatalf("expected decision toggleable and currently CPU, got %+v", decCard)
+	}
+
+	// 3. SetDecisionDevice switches to GPU & ClearDecisionModel unbinds cleanly
+	if err := mgr.SetDecisionDevice(false); err != nil {
+		t.Fatalf("SetDecisionDevice(false) failed: %v", err)
+	}
+	if mgr.Config().Providers.Decision.ForceCPU {
+		t.Fatalf("expected ForceCPU=false after SetDecisionDevice(false)")
+	}
+	snap2 := mgr.OverviewSnapshot(context.Background())
+	for _, ep := range snap2.Endpoints {
+		if ep.ID == "decision" && !ep.DecisionGPU {
+			t.Fatalf("expected decision card DecisionGPU=true after toggle, got %+v", ep)
+		}
+	}
+	if err := mgr.ClearDecisionModel(); err != nil {
+		t.Fatalf("ClearDecisionModel failed: %v", err)
+	}
+	if mgr.Config().Providers.Decision.Model != "" || mgr.Config().Providers.Decision.Mode != "auto" {
+		t.Fatalf("expected decision model cleared, got %+v", mgr.Config().Providers.Decision)
+	}
+
+	// 4. LLMModelBridge local listing, on-demand load & disabling unloads VRAM
+	localLAMQ := mgr.LocalLLMModels(context.Background(), "lamq")
+	if len(localLAMQ) != 1 {
+		t.Fatalf("expected 1 enabled local lamq model, got %+v", localLAMQ)
+	}
+	if err := mgr.EnsureLLMModelReady(context.Background(), "lamq", localLAMQ[0]); err != nil {
+		t.Fatalf("EnsureLLMModelReady failed: %v", err)
+	}
+	if len(lamqStub.loadedModels) != 1 || lamqStub.loadedModels[0] != localLAMQ[0] {
+		t.Fatalf("expected lamq EnsureModelLoaded invoked, got %+v", lamqStub.loadedModels)
+	}
+	if err := mgr.SetModelExposed(context.Background(), "ollama", "qwen3.5:9b", false); err != nil {
+		t.Fatalf("SetModelExposed(false) failed: %v", err)
+	}
+	if ollamaStub.unloadedModel != "qwen3.5:9b" {
+		t.Fatalf("expected disabling ollama model to auto-unload qwen3.5:9b, got %q", ollamaStub.unloadedModel)
+	}
+	if mgr.IsLLMModelExposed("ollama", "qwen3.5:9b") {
+		t.Fatalf("expected qwen3.5:9b no longer exposed after disabling")
+	}
+}
+
+type blockingPullProvider struct {
+	stubProvider
+	startedCh chan string
+	releaseCh chan struct{}
+}
+
+func (b *blockingPullProvider) ListModels(context.Context) ([]providers.ModelInfo, error) {
+	return nil, nil
+}
+func (b *blockingPullProvider) DeleteModel(context.Context, string) error { return nil }
+func (b *blockingPullProvider) PullModel(ctx context.Context, modelID string, progress chan<- providers.Progress) error {
+	if progress != nil {
+		progress <- providers.Progress{Stage: "pulling", Percent: 40, Message: "downloading " + modelID}
+	}
+	select {
+	case b.startedCh <- modelID:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.releaseCh:
+		return nil
+	}
+}
+
+func TestDownloadQueue_MultiModelQueuePauseAndResume(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Node.DataDir = filepath.Join(tmp, "data")
+	cat, _ := config.LoadCatalog()
+
+	pullProv := &blockingPullProvider{
+		stubProvider: stubProvider{meta: providers.ProviderMeta{ID: "ollama", Name: "Ollama", Resource: providers.ResourceGPU}},
+		startedCh:    make(chan string, 4),
+		releaseCh:    make(chan struct{}),
+	}
+	reg := providers.NewRegistry()
+	_ = reg.Register(pullProv)
+
+	mgr := NewManager(filepath.Join(tmp, "config.yaml"), cfg, cat, reg)
+	defer mgr.Shutdown(context.Background())
+
+	t1, _ := mgr.EnqueueModelDownload("ollama", "model-a")
+	t2, _ := mgr.EnqueueModelDownload("ollama", "model-b")
+
+	// Wait for model-a to begin downloading.
+	if got := <-pullProv.startedCh; got != "model-a" {
+		t.Fatalf("expected model-a first, got %s", got)
+	}
+
+	// Pause model-a -> queue must pause model-a and automatically start model-b.
+	if !mgr.PauseModelDownload(t1.ID) {
+		t.Fatalf("PauseModelDownload returned false")
+	}
+	if got := <-pullProv.startedCh; got != "model-b" {
+		t.Fatalf("expected model-b to start after pausing model-a, got %s", got)
+	}
+
+	// Allow downloads to complete, then resume model-a.
+	close(pullProv.releaseCh)
+	if !mgr.ResumeModelDownload(t1.ID) {
+		t.Fatalf("ResumeModelDownload returned false")
+	}
+
+	// Wait briefly for both tasks to complete.
+	deadline := make(chan struct{})
+	go func() {
+		for {
+			tasks := mgr.DownloadTasks()
+			done := 0
+			for _, tk := range tasks {
+				if (tk.ID == t1.ID || tk.ID == t2.ID) && tk.Status == DownloadCompleted {
+					done++
+				}
+			}
+			if done == 2 {
+				close(deadline)
+				return
+			}
+		}
+	}()
+	<-deadline
+}

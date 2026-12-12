@@ -1,0 +1,60 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Tide Node"
+           Manufacturer="Tide Node"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="7E9C4B6A-3D2F-4E81-A95B-1C8D6F4E2A10"
+           Scope="perUser"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 Tide Node，请先卸载后再安装旧版本。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.exe" SourceFile="$(var.ExePath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/tide-node" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolderLocal" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="TideNode">
+          <Component Id="MainExecutable" Guid="B4D2A1F0-8C6E-49B2-9F31-6A5E0C7D8B24">
+            <File Id="TideNodeExe" Source="$(var.ExePath)" />
+            <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+            <RemoveFolder Id="RemoveProgramsFolderLocal" Directory="ProgramsFolderLocal" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\TideNode" Name="installed_exe" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Tide Node">
+        <Component Id="StartMenuShortcut" Guid="C7A1E5B2-4F8D-42C9-8B14-2E9F3A6C1D85">
+          <Shortcut Id="ApplicationStartMenuShortcut"
+                    Name="Tide Node"
+                    Description="Tide Node — Windows 本地 AI 算力管家"
+                    Target="[INSTALLFOLDER]tide-node.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanUpStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\TideNode" Name="start_menu_shortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="D9F3C8A4-6B1E-47D2-A538-9C0E1F4B7A62">
+        <Shortcut Id="ApplicationDesktopShortcut"
+                  Name="Tide Node"
+                  Description="Tide Node — Windows 本地 AI 算力管家"
+                  Target="[INSTALLFOLDER]tide-node.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\TideNode" Name="desktop_shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Tide Node" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+</Wix>

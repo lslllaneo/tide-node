@@ -17,6 +17,7 @@ const (
 	EventLog             EventType = "log"
 	EventConfigChanged   EventType = "config_changed"
 	EventNotify          EventType = "notify"
+	EventDownloadQueue   EventType = "download_queue"
 )
 
 type Event struct {

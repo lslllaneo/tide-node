@@ -34,22 +34,37 @@ type Provider struct {
 	ollamaClient *http.Client
 	onLog        func(string)
 
-	mu        sync.Mutex
-	srv       *http.Server
-	ln        net.Listener
-	usingExt  bool
-	activeVer string
+	mu             sync.Mutex
+	srv            *http.Server
+	ln             net.Listener
+	usingExt       bool
+	activeVer      string
+	nativeDecCache map[string]bool // model -> true if model uses Ollama native /v1/systemone
 }
 
 func New(getCfg func() *config.Config, catalog *config.Catalog, onLog func(string)) *Provider {
 	return &Provider{
-		getCfg:       getCfg,
-		catalog:      catalog,
-		runner:       process.NewRunner(onLog),
-		client:       &http.Client{Timeout: 3 * time.Second},
-		ollamaClient: &http.Client{Timeout: 60 * time.Second},
-		onLog:        onLog,
+		getCfg:         getCfg,
+		catalog:        catalog,
+		runner:         process.NewRunner(onLog),
+		client:         &http.Client{Timeout: 3 * time.Second},
+		ollamaClient:   &http.Client{Timeout: 180 * time.Second}, // Allow first-time MLX-CUDA kernel JIT compilation
+		onLog:          onLog,
+		nativeDecCache: make(map[string]bool),
 	}
+}
+
+func (p *Provider) usesGPU() bool {
+	cfg := p.getCfg()
+	if cfg == nil {
+		return false
+	}
+	dc := cfg.Providers.Decision
+	if dc.ForceCPU {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(dc.Mode))
+	return mode == "ollama" || (mode == "auto" && strings.TrimSpace(dc.Model) != "")
 }
 
 func (p *Provider) Meta() providers.ProviderMeta {
@@ -57,11 +72,15 @@ func (p *Provider) Meta() providers.ProviderMeta {
 	if cfg := p.getCfg(); cfg != nil && cfg.Providers.Decision.InternalPort > 0 {
 		port = cfg.Providers.Decision.InternalPort
 	}
+	res := providers.ResourceCPU
+	if p.usesGPU() {
+		res = providers.ResourceGPU
+	}
 	return providers.ProviderMeta{
 		ID:          "decision",
 		Name:        "System One",
-		Description: "轻量结构化路由决策，默认纯 CPU 运行",
-		Resource:    providers.ResourceCPU,
+		Description: "轻量结构化路由决策，支持纯 CPU 或 Ollama GPU 切换",
+		Resource:    res,
 		DefaultPort: port,
 	}
 }
@@ -101,7 +120,7 @@ func (p *Provider) activeDescription() string {
 	mode := strings.ToLower(strings.TrimSpace(dc.Mode))
 	devTag := "CPU · 0 VRAM"
 	if !dc.ForceCPU {
-		devTag = "Auto GPU/CPU"
+		devTag = "GPU"
 	}
 	switch mode {
 	case "ollama":
@@ -208,10 +227,53 @@ func (p *Provider) startEmbeddedServer() error {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		dev := "cpu"
+		if p.usesGPU() {
+			dev = "gpu"
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "ok",
-			"device": "cpu",
+			"device": dev,
+			"engine": p.activeDescription(),
+		})
+	})
+	mux.HandleFunc("/v1/systemone/health", func(w http.ResponseWriter, r *http.Request) {
+		dev := "cpu"
+		if p.usesGPU() {
+			dev = "gpu"
+		}
+		cfg := p.getCfg()
+		dc := cfg.Providers.Decision
+		mode := strings.ToLower(strings.TrimSpace(dc.Mode))
+		if mode == "ollama" || (mode == "auto" && strings.TrimSpace(dc.Model) != "") {
+			reqCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			oReq, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, p.ollamaBaseURL()+"/api/version", nil)
+			oResp, oErr := p.client.Do(oReq)
+			if oErr != nil || oResp.StatusCode != http.StatusOK {
+				if oResp != nil {
+					_ = oResp.Body.Close()
+				}
+				if mode == "ollama" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadGateway)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"status": "degraded",
+						"device": dev,
+						"engine": p.activeDescription(),
+						"error":  "依赖的 Ollama 引擎未响应",
+					})
+					return
+				}
+			} else {
+				_ = oResp.Body.Close()
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "ok",
+			"device": dev,
 			"engine": p.activeDescription(),
 		})
 	})
@@ -287,25 +349,46 @@ func (p *Provider) Routes() []providers.RouteSpec {
 			Prefix:     "/v1/systemone",
 			Upstream:   u,
 			Auth:       providers.AuthBearerToken,
-			Resource:   providers.ResourceCPU,
+			Resource:   p.Meta().Resource,
 			SupportSSE: false,
 		},
 	}
 }
 
-// SystemOneRequest follows the TypeSafe System One schema in docs/SPEC.md Section 3.4.
+// SystemOneRequest accepts both Tide Node simplified System One schema (bool/choice/score)
+// and native Ollama /v1/systemone schema (noul/choice/score with instructions, criteria, string/object state, images).
 type SystemOneRequest struct {
 	Model     string                       `json:"model,omitempty"`
-	State     map[string]any               `json:"state"`
+	State     any                          `json:"state"`
+	Images    []string                     `json:"images,omitempty"`
 	Questions map[string]SystemOneQuestion `json:"questions"`
 }
 
 type SystemOneQuestion struct {
-	Type    string   `json:"type"` // "bool" | "choice" | "score"
-	Prompt  string   `json:"prompt,omitempty"`
-	Choices []string `json:"choices,omitempty"`
-	Min     float64  `json:"min,omitempty"`
-	Max     float64  `json:"max,omitempty"`
+	Type         string   `json:"type"` // "bool" | "noul" | "choice" | "score"
+	Prompt       string   `json:"prompt,omitempty"`
+	Instructions string   `json:"instructions,omitempty"`
+	Choices      []string `json:"choices,omitempty"`
+	Criteria     any      `json:"criteria,omitempty"` // map[string]any for choice/noul or []string for score
+	Min          float64  `json:"min,omitempty"`
+	Max          float64  `json:"max,omitempty"`
+}
+
+func (q SystemOneQuestion) effectiveInstructions(key string) string {
+	if s := strings.TrimSpace(q.Instructions); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(q.Prompt); s != "" {
+		return s
+	}
+	return fmt.Sprintf("Evaluate %s based on the provided state.", key)
+}
+
+type ollamaDecisionResult struct {
+	Backend string
+	Answers map[string]any
+	Details map[string]any
+	Usage   map[string]any
 }
 
 func (p *Provider) handleSystemOne(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +397,7 @@ func (p *Provider) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req SystemOneRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -347,19 +430,26 @@ func (p *Provider) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		answers, err := p.evalViaOllama(r.Context(), targetModel, dc.ForceCPU, req)
+		res, err := p.evalViaOllama(r.Context(), targetModel, dc.ForceCPU, req)
 		if err == nil {
 			dev := "cpu"
 			if !dc.ForceCPU {
-				dev = "auto"
+				dev = "gpu"
+			}
+			out := map[string]any{
+				"model":   targetModel,
+				"backend": res.Backend,
+				"device":  dev,
+				"answers": res.Answers,
+			}
+			if len(res.Details) > 0 {
+				out["details"] = res.Details
+			}
+			if len(res.Usage) > 0 {
+				out["usage"] = res.Usage
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model":   targetModel,
-				"backend": "ollama",
-				"device":  dev,
-				"answers": answers,
-			})
+			_ = json.NewEncoder(w).Encode(out)
 			return
 		}
 		if p.onLog != nil {
@@ -389,19 +479,25 @@ func (p *Provider) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// buildQuestionsJSONSchema builds a strict JSON Schema matching req.Questions for Ollama Structured Outputs.
+// buildQuestionsJSONSchema builds a strict JSON Schema matching req.Questions for Ollama Chat Structured Outputs.
 func buildQuestionsJSONSchema(questions map[string]SystemOneQuestion) map[string]any {
 	props := make(map[string]any, len(questions))
 	required := make([]string, 0, len(questions))
 	for key, q := range questions {
 		required = append(required, key)
 		switch strings.ToLower(q.Type) {
-		case "bool", "boolean":
+		case "bool", "boolean", "noul":
 			props[key] = map[string]any{"type": "boolean"}
 		case "choice", "enum":
 			prop := map[string]any{"type": "string"}
 			if len(q.Choices) > 0 {
 				prop["enum"] = q.Choices
+			} else if cm, ok := q.Criteria.(map[string]any); ok && len(cm) > 0 {
+				keys := make([]string, 0, len(cm))
+				for k := range cm {
+					keys = append(keys, k)
+				}
+				prop["enum"] = keys
 			}
 			props[key] = prop
 		case "score", "number":
@@ -423,7 +519,243 @@ func buildQuestionsJSONSchema(questions map[string]SystemOneQuestion) map[string
 	}
 }
 
-func (p *Provider) evalViaOllama(ctx context.Context, model string, forceCPU bool, req SystemOneRequest) (map[string]any, error) {
+func (p *Provider) isLikelyNativeDecisionModel(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	p.mu.Lock()
+	cached, ok := p.nativeDecCache[low]
+	p.mu.Unlock()
+	if ok {
+		return cached
+	}
+	for _, kw := range []string{"decider", "systemone", "nimble", "clef", "tev1"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Provider) markNativeDecisionModel(model string, native bool) {
+	low := strings.ToLower(strings.TrimSpace(model))
+	p.mu.Lock()
+	if p.nativeDecCache == nil {
+		p.nativeDecCache = make(map[string]bool)
+	}
+	p.nativeDecCache[low] = native
+	p.mu.Unlock()
+}
+
+func (p *Provider) evalViaOllama(ctx context.Context, model string, forceCPU bool, req SystemOneRequest) (*ollamaDecisionResult, error) {
+	// Native Ollama decision models (e.g. pplx-decider-flash, pplx-decider, nimble, clef)
+	// do not support /api/chat and must be invoked via Ollama's native /v1/systemone endpoint.
+	if p.isLikelyNativeDecisionModel(model) {
+		res, err := p.evalViaOllamaSystemOne(ctx, model, forceCPU, req)
+		if err == nil {
+			p.markNativeDecisionModel(model, true)
+			return res, nil
+		}
+		// If Ollama is older and returns 404 on /v1/systemone, fall through to try /api/chat.
+		if !strings.Contains(err.Error(), "HTTP 404") {
+			return nil, err
+		}
+	}
+
+	answers, err := p.evalViaOllamaChat(ctx, model, forceCPU, req)
+	if err == nil {
+		p.markNativeDecisionModel(model, false)
+		return &ollamaDecisionResult{
+			Backend: "ollama",
+			Answers: answers,
+		}, nil
+	}
+
+	// Automatic recovery: if a user selected any non-chat decision model (e.g. custom tag),
+	// Ollama returns `"<model>" does not support chat`; transparently switch to native /v1/systemone.
+	if strings.Contains(strings.ToLower(err.Error()), "does not support chat") {
+		p.markNativeDecisionModel(model, true)
+		return p.evalViaOllamaSystemOne(ctx, model, forceCPU, req)
+	}
+	return nil, err
+}
+
+func buildNativeSystemOneQuestions(questions map[string]SystemOneQuestion) map[string]any {
+	out := make(map[string]any, len(questions))
+	for key, q := range questions {
+		lowType := strings.ToLower(strings.TrimSpace(q.Type))
+		instr := q.effectiveInstructions(key)
+		switch lowType {
+		case "bool", "boolean", "noul":
+			item := map[string]any{
+				"type":         "noul",
+				"instructions": instr,
+			}
+			if q.Criteria != nil {
+				item["criteria"] = q.Criteria
+			}
+			out[key] = item
+		case "choice", "enum":
+			item := map[string]any{
+				"type":         "choice",
+				"instructions": instr,
+			}
+			if q.Criteria != nil {
+				item["criteria"] = q.Criteria
+			} else if len(q.Choices) > 0 {
+				crit := make(map[string]any, len(q.Choices))
+				for _, c := range q.Choices {
+					crit[c] = c
+				}
+				item["criteria"] = crit
+			}
+			out[key] = item
+		case "score", "number":
+			item := map[string]any{
+				"type":         "score",
+				"instructions": instr,
+			}
+			if q.Criteria != nil {
+				item["criteria"] = q.Criteria
+			} else {
+				lo, hi := q.Min, q.Max
+				if hi <= lo {
+					lo, hi = 0, 10
+				}
+				mid := (lo + hi) / 2.0
+				item["criteria"] = []string{
+					fmt.Sprintf("Low (%g)", lo),
+					fmt.Sprintf("Medium (%g)", mid),
+					fmt.Sprintf("High (%g)", hi),
+				}
+			}
+			out[key] = item
+		default:
+			item := map[string]any{
+				"type":         "noul",
+				"instructions": instr,
+			}
+			out[key] = item
+		}
+	}
+	return out
+}
+
+func (p *Provider) evalViaOllamaSystemOne(ctx context.Context, model string, forceCPU bool, req SystemOneRequest) (*ollamaDecisionResult, error) {
+	nativeQuestions := buildNativeSystemOneQuestions(req.Questions)
+
+	doPost := func(stateVal any, includeOptions bool) (int, []byte, error) {
+		payload := map[string]any{
+			"model":     model,
+			"state":     stateVal,
+			"questions": nativeQuestions,
+		}
+		if len(req.Images) > 0 {
+			payload["images"] = req.Images
+		}
+		if includeOptions && forceCPU {
+			payload["options"] = map[string]any{"num_gpu": 0}
+		}
+		bodyBytes, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.ollamaBaseURL()+"/v1/systemone", bytes.NewReader(bodyBytes))
+		if err != nil {
+			return 0, nil, err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := p.ollamaClient.Do(httpReq)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes(), nil
+	}
+
+	status, rawResp, err := doPost(req.State, forceCPU)
+	if err != nil {
+		return nil, err
+	}
+	// If Ollama expects state as a string or rejects options on /v1/systemone, retry cleanly.
+	if status == http.StatusBadRequest {
+		lowErr := strings.ToLower(string(rawResp))
+		nextState := req.State
+		retry := false
+		if _, isStr := req.State.(string); !isStr && (strings.Contains(lowErr, "state") || strings.Contains(lowErr, "string")) {
+			if b, mErr := json.Marshal(req.State); mErr == nil {
+				nextState = string(b)
+				retry = true
+			}
+		}
+		nextOpts := forceCPU
+		if forceCPU && strings.Contains(lowErr, "option") {
+			nextOpts = false
+			retry = true
+		}
+		if retry {
+			status, rawResp, err = doPost(nextState, nextOpts)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("Ollama /v1/systemone HTTP %d: %s", status, strings.TrimSpace(string(rawResp)))
+	}
+
+	var nativeResp struct {
+		Answers map[string]any `json:"answers"`
+		Usage   map[string]any `json:"usage"`
+		Error   string         `json:"error"`
+	}
+	if err := json.Unmarshal(rawResp, &nativeResp); err != nil {
+		return nil, fmt.Errorf("解析 Ollama /v1/systemone 响应失败: %w", err)
+	}
+	if nativeResp.Error != "" {
+		return nil, fmt.Errorf("%s", nativeResp.Error)
+	}
+
+	// Normalize simplified caller types (bool / choice-with-choices) into ergonomic answers
+	// while preserving full probability/confidence breakdown in details (and preserving native noul/criteria verbatim).
+	normalized := make(map[string]any, len(nativeResp.Answers))
+	for key, rawAns := range nativeResp.Answers {
+		q, hasQ := req.Questions[key]
+		ansMap, isMap := rawAns.(map[string]any)
+		if !hasQ || !isMap {
+			normalized[key] = rawAns
+			continue
+		}
+		lowType := strings.ToLower(strings.TrimSpace(q.Type))
+		switch {
+		case (lowType == "bool" || lowType == "boolean") && q.Criteria == nil:
+			if prob, ok := ansMap["noul"].(float64); ok {
+				normalized[key] = prob >= 0.5
+			} else if b, ok := ansMap["bool"].(bool); ok {
+				normalized[key] = b
+			} else {
+				normalized[key] = rawAns
+			}
+		case (lowType == "choice" || lowType == "enum") && q.Criteria == nil:
+			if ch, ok := ansMap["choice"].(string); ok {
+				normalized[key] = ch
+			} else {
+				normalized[key] = rawAns
+			}
+		default:
+			normalized[key] = rawAns
+		}
+	}
+
+	return &ollamaDecisionResult{
+		Backend: "ollama-systemone",
+		Answers: normalized,
+		Details: nativeResp.Answers,
+		Usage:   nativeResp.Usage,
+	}, nil
+}
+
+func (p *Provider) evalViaOllamaChat(ctx context.Context, model string, forceCPU bool, req SystemOneRequest) (map[string]any, error) {
 	schema := buildQuestionsJSONSchema(req.Questions)
 	userPayload, _ := json.Marshal(map[string]any{
 		"state":     req.State,
@@ -434,7 +766,7 @@ func (p *Provider) evalViaOllama(ctx context.Context, model string, forceCPU boo
 		"temperature": 0,
 	}
 	if forceCPU {
-		// Strictly run on CPU (0 MB VRAM), completely avoiding GPU contention on 4070 Ti.
+		// Strictly run on CPU (0 MB VRAM), completely avoiding GPU contention.
 		options["num_gpu"] = 0
 	}
 
@@ -499,14 +831,15 @@ func (p *Provider) evalViaOllama(ctx context.Context, model string, forceCPU boo
 func evalBuiltinHeuristics(req SystemOneRequest) map[string]any {
 	stateJSON, _ := json.Marshal(req.State)
 	stateText := strings.ToLower(string(stateJSON))
+	stateMap, _ := req.State.(map[string]any)
 
 	answers := make(map[string]any, len(req.Questions))
 	for key, q := range req.Questions {
 		switch strings.ToLower(q.Type) {
-		case "bool", "boolean":
-			answers[key] = evalBoolHeuristic(key, q.Prompt, req.State, stateText)
+		case "bool", "boolean", "noul":
+			answers[key] = evalBoolHeuristic(key, q.effectiveInstructions(key), stateMap, stateText)
 		case "choice", "enum":
-			answers[key] = evalChoiceHeuristic(q.Choices, req.State, stateText)
+			answers[key] = evalChoiceHeuristic(q.Choices, stateMap, stateText)
 		case "score", "number":
 			lo, hi := q.Min, q.Max
 			if hi <= lo {

@@ -487,6 +487,43 @@ func (p *Provider) Upgrade(ctx context.Context, targetVersion string, progress c
 	return nil
 }
 
+// UnloadModel immediately evicts a single loaded model from Ollama memory/VRAM via keep_alive=0.
+func (p *Provider) UnloadModel(ctx context.Context, modelID string) error {
+	name := strings.TrimSpace(modelID)
+	if name == "" {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	payload, _ := json.Marshal(map[string]any{
+		"model":      name,
+		"keep_alive": 0,
+	})
+	// Try /api/generate first; if embedding-only model rejects it, fall back to /api/embed.
+	r1, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.baseURL()+"/api/generate", bytes.NewReader(payload))
+	if err == nil {
+		r1.Header.Set("Content-Type", "application/json")
+		if resp1, err1 := p.client.Do(r1); err1 == nil {
+			_ = resp1.Body.Close()
+			if resp1.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+	}
+	r2, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.baseURL()+"/api/embed", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	r2.Header.Set("Content-Type", "application/json")
+	resp2, err2 := p.client.Do(r2)
+	if err2 != nil {
+		return err2
+	}
+	_ = resp2.Body.Close()
+	return nil
+}
+
 // UnloadVRAM queries /api/ps and evicts every loaded model immediately via keep_alive=0.
 func (p *Provider) UnloadVRAM(ctx context.Context) error {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -516,28 +553,7 @@ func (p *Provider) UnloadVRAM(ctx context.Context) error {
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
-			payload, _ := json.Marshal(map[string]any{
-				"model":      name,
-				"keep_alive": 0,
-			})
-			// Try /api/generate first; if embedding-only model rejects it, fall back to /api/embed.
-			r1, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.baseURL()+"/api/generate", bytes.NewReader(payload))
-			if err == nil {
-				r1.Header.Set("Content-Type", "application/json")
-				if resp1, err1 := p.client.Do(r1); err1 == nil {
-					_ = resp1.Body.Close()
-					if resp1.StatusCode == http.StatusOK {
-						return
-					}
-				}
-			}
-			r2, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.baseURL()+"/api/embed", bytes.NewReader(payload))
-			if err == nil {
-				r2.Header.Set("Content-Type", "application/json")
-				if resp2, err2 := p.client.Do(r2); err2 == nil {
-					_ = resp2.Body.Close()
-				}
-			}
+			_ = p.UnloadModel(reqCtx, name)
 		}(modelName)
 	}
 	wg.Wait()
@@ -562,15 +578,26 @@ func (p *Provider) ListModels(ctx context.Context) ([]providers.ModelInfo, error
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// Gather currently loaded models from /api/ps.
+	// Gather currently loaded models & VRAM usage from /api/ps.
 	loaded := make(map[string]bool)
+	loadedVRAMMB := make(map[string]uint64)
 	if psReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.baseURL()+"/api/ps", nil); err == nil {
 		if psResp, err := p.client.Do(psReq); err == nil {
 			var ps psResponse
 			_ = json.NewDecoder(psResp.Body).Decode(&ps)
 			_ = psResp.Body.Close()
 			for _, m := range ps.Models {
-				loaded[m.Name] = true
+				name := m.Name
+				if name == "" {
+					name = m.Model
+				}
+				if name == "" {
+					continue
+				}
+				loaded[name] = true
+				if m.SizeVRAM > 0 {
+					loadedVRAMMB[name] = uint64(m.SizeVRAM) / (1024 * 1024)
+				}
 			}
 		}
 	}
@@ -602,6 +629,7 @@ func (p *Provider) ListModels(ctx context.Context) ([]providers.ModelInfo, error
 			Name:       m.Name,
 			SizeBytes:  m.Size,
 			LoadedVRAM: loaded[m.Name],
+			VRAMUsedMB: loadedVRAMMB[m.Name],
 		})
 	}
 	return res, nil

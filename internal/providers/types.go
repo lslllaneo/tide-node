@@ -68,6 +68,7 @@ type ModelInfo struct {
 	Name       string `json:"name"`
 	SizeBytes  int64  `json:"size_bytes"`
 	LoadedVRAM bool   `json:"loaded_vram,omitempty"`
+	VRAMUsedMB uint64 `json:"vram_used_mb,omitempty"`
 }
 
 // Provider is the unified plugin contract for all AI compute engines.
@@ -96,6 +97,17 @@ type ModelManager interface {
 	ListModels(ctx context.Context) ([]ModelInfo, error)
 	PullModel(ctx context.Context, modelID string, progress chan<- Progress) error
 	DeleteModel(ctx context.Context, modelID string) error
+}
+
+// OnDemandModelLoader is an optional capability for single-active-model engines (e.g. LookAtMyQuant)
+// enabling transparent on-demand model loading/switching from the unified /v1/ gateway.
+type OnDemandModelLoader interface {
+	EnsureModelLoaded(ctx context.Context, modelID string) error
+}
+
+// ModelUnloader is an optional capability for evicting a single loaded model from VRAM/RAM.
+type ModelUnloader interface {
+	UnloadModel(ctx context.Context, modelID string) error
 }
 
 // ModelSearchResult represents an online or catalog model returned by model search.

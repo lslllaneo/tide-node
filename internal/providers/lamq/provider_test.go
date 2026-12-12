@@ -197,7 +197,16 @@ func TestLAMQCheckEnvRoutesPullListAndDelete(t *testing.T) {
 		t.Fatalf("expected empty models after delete, got %+v", list2)
 	}
 
-	// 7. Installed CheckEnv when runner + src + venv exist
+	// 7. Incomplete repo directory (only config.json or leftover .part file) must NOT show up in ListModels.
+	incompleteDir := p.repoLocalDir("org/half-downloaded-model")
+	_ = os.MkdirAll(incompleteDir, 0o755)
+	_ = os.WriteFile(filepath.Join(incompleteDir, "config.json"), []byte(`{}`), 0o644)
+	_ = os.WriteFile(filepath.Join(incompleteDir, "layer_00.bin.part"), []byte("partial"), 0o644)
+	if listInc, err := p.ListModels(context.Background()); err != nil || len(listInc) != 0 {
+		t.Fatalf("expected incomplete repo excluded from ListModels, got %+v (err=%v)", listInc, err)
+	}
+
+	// 8. Installed CheckEnv when runner + src + venv exist
 	_ = p.ensureRunnerScript()
 	_ = os.MkdirAll(p.sourceDir(), 0o755)
 	_ = os.WriteFile(filepath.Join(p.sourceDir(), "pyproject.toml"), []byte("[project]\nname='lookatmyquant'\n"), 0o644)

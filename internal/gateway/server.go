@@ -27,6 +27,15 @@ type NodeBridge interface {
 	AuditLog(remoteIP, method, redactedPath string, status int, latency time.Duration)
 }
 
+// LLMModelBridge is an optional extension of NodeBridge that enforces explicit user-enabled
+// model whitelisting on /v1/models and POST /v1/*, exposes on-disk repositories (e.g. LookAtMyQuant),
+// and triggers transparent on-demand model switching.
+type LLMModelBridge interface {
+	IsLLMModelExposed(providerID, modelID string) bool
+	LocalLLMModels(ctx context.Context, providerID string) []string
+	EnsureLLMModelReady(ctx context.Context, providerID, modelID string) error
+}
+
 type mountedRoute struct {
 	spec  providers.RouteSpec
 	proxy *httputil.ReverseProxy
@@ -271,8 +280,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// Allowed by LAN CIDR whitelist alone.
 	}
 
-	// Layer 5: GPU Concurrency Semaphore (CPU providers bypass completely).
-	if route.spec.Resource == providers.ResourceGPU {
+	// Layer 5: GPU Concurrency Semaphore (CPU providers & lightweight metadata/health GET probes bypass).
+	if route.spec.Resource == providers.ResourceGPU && !isMetadataReadRequest(r) {
 		timer := time.NewTimer(rc.gpuQueueTimeout)
 		select {
 		case rc.gpuSem <- struct{}{}:
@@ -289,8 +298,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Layer 6: Reverse proxy (with unified model-aware /v1/ dispatch & SSE zero-buffer flush).
-	if len(matchedRoutes) > 1 && route.spec.Prefix == "/v1/" {
+	// Layer 6: Reverse proxy (with unified model-aware /v1/ dispatch, on-demand loading & SSE zero-buffer flush).
+	if route.spec.Prefix == "/v1/" {
 		s.serveUnifiedV1(sr, r, matchedRoutes)
 		return
 	}
@@ -337,4 +346,16 @@ func (s *Server) matchRoutes(path string) []mountedRoute {
 		}
 	}
 	return matched
+}
+
+// isMetadataReadRequest identifies lightweight read-only discovery/health endpoints
+// that must never block behind long-running GPU inference jobs.
+func isMetadataReadRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	p := strings.TrimRight(r.URL.Path, "/")
+	return p == "/v1/models" ||
+		strings.HasSuffix(p, "/health") ||
+		strings.HasSuffix(p, "/ping")
 }

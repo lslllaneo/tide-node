@@ -42,6 +42,7 @@ type Provider struct {
 	hfBaseOvr []string // Optional test override for HuggingFace base URLs
 
 	mu            sync.Mutex
+	loadMu        sync.Mutex
 	managedBySelf bool
 	activeModel   string
 }
@@ -464,9 +465,111 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 }
 
 func (p *Provider) Start(ctx context.Context) error {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
 	if p.ping(ctx) {
 		return nil
 	}
+
+	modelID := p.configuredModel()
+	repoID, localDir, ok := p.resolveLocalModel(modelID)
+	if !ok {
+		// Fall back cleanly to the first locally downloaded model if the default hasn't been pulled yet.
+		if models, err := p.ListModels(ctx); err == nil && len(models) > 0 {
+			if fbRepo, fbDir, fbOK := p.resolveLocalModel(models[0].Name); fbOK {
+				repoID, localDir, ok = fbRepo, fbDir, true
+			}
+		}
+	}
+	if !ok {
+		if norm, _ := NormalizeHFRepoID(modelID); norm != "" {
+			modelID = norm
+		}
+		return fmt.Errorf("尚未下载模型 %s，请先前往「模型 -> 发现模型 -> HuggingFace」拉取该模型", modelID)
+	}
+	return p.startWithRepoLocked(ctx, repoID, localDir)
+}
+
+// EnsureModelLoaded implements providers.OnDemandModelLoader so the unified /v1/ gateway
+// can transparently switch and start any locally downloaded LookAtMyQuant model on demand.
+func (p *Provider) EnsureModelLoaded(ctx context.Context, modelID string) error {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	repoID, localDir, ok := p.resolveLocalModel(modelID)
+	if !ok {
+		return fmt.Errorf("LookAtMyQuant 本地未找到已下载模型 %q", modelID)
+	}
+
+	p.mu.Lock()
+	curActive := p.activeModel
+	p.mu.Unlock()
+	if strings.EqualFold(curActive, repoID) && p.runner.IsRunning() && p.ping(ctx) {
+		return nil
+	}
+
+	if p.onLog != nil {
+		if curActive != "" && !strings.EqualFold(curActive, repoID) {
+			p.onLog(fmt.Sprintf("按需切换 LookAtMyQuant 模型: %s -> %s", curActive, repoID))
+		} else {
+			p.onLog(fmt.Sprintf("按需加载 LookAtMyQuant 模型: %s", repoID))
+		}
+	}
+	_ = p.Stop(ctx)
+	return p.startWithRepoLocked(ctx, repoID, localDir)
+}
+
+// UnloadModel implements providers.ModelUnloader by stopping the single-model process.
+func (p *Provider) UnloadModel(ctx context.Context, modelID string) error {
+	p.mu.Lock()
+	active := p.activeModel
+	p.mu.Unlock()
+	if modelID == "" || active == "" || strings.EqualFold(active, modelID) {
+		return p.Stop(ctx)
+	}
+	return nil
+}
+
+func (p *Provider) resolveLocalModel(modelID string) (string, string, bool) {
+	want := strings.TrimSpace(modelID)
+	if want == "" {
+		return "", "", false
+	}
+	norm, _ := NormalizeHFRepoID(want)
+	candidates := []string{strings.ToLower(want)}
+	if norm != "" {
+		candidates = append(candidates, strings.ToLower(norm))
+		if dir := p.repoLocalDir(norm); p.isRepoDownloaded(dir) {
+			return norm, dir, true
+		}
+	}
+	// Scan downloaded repos to match short names (after '/') or '--' dir names.
+	models, err := p.ListModels(context.Background())
+	if err != nil {
+		return "", "", false
+	}
+	for _, m := range models {
+		repo := strings.TrimSpace(m.Name)
+		lowRepo := strings.ToLower(repo)
+		lowDir := strings.ToLower(p.repoDirName(repo))
+		shortName := lowRepo
+		if _, after, hasSlash := strings.Cut(lowRepo, "/"); hasSlash && after != "" {
+			shortName = after
+		}
+		for _, c := range candidates {
+			if c == lowRepo || c == lowDir || c == shortName {
+				dir := p.repoLocalDir(repo)
+				if p.isRepoDownloaded(dir) {
+					return repo, dir, true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (p *Provider) startWithRepoLocked(ctx context.Context, repoID, localDir string) error {
 	venvPy := p.venvPythonPath()
 	if _, err := os.Stat(venvPy); err != nil {
 		return fmt.Errorf("LookAtMyQuant 引擎尚未安装，请先在引擎页点击一键安装")
@@ -476,16 +579,6 @@ func (p *Provider) Start(ctx context.Context) error {
 	}
 	if err := p.ensureWindowsShim(); err != nil {
 		return err
-	}
-
-	modelID := p.configuredModel()
-	repoID, _ := NormalizeHFRepoID(modelID)
-	if repoID == "" {
-		repoID = modelID
-	}
-	localDir := p.repoLocalDir(repoID)
-	if !p.isRepoDownloaded(localDir) {
-		return fmt.Errorf("尚未下载模型 %s，请先前往「模型 -> 发现模型 -> HuggingFace」拉取该模型", repoID)
 	}
 
 	cfg := p.getCfg()
@@ -680,18 +773,49 @@ func (p *Provider) Upgrade(ctx context.Context, targetVersion string, progress c
 	return nil
 }
 
-func (p *Provider) isRepoDownloaded(dir string) bool {
-	if _, err := os.Stat(filepath.Join(dir, completeMarkerName)); err == nil {
-		return true
-	}
-	// Also accept manually copied directories containing config.json
-	if _, err := os.Stat(filepath.Join(dir, "config.json")); err == nil {
-		return true
-	}
-	return false
+func hasIncompletePartFiles(dir string) bool {
+	found := false
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		name := strings.ToLower(d.Name())
+		if strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".part.meta.json") {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
-// ListModels scans <data_dir>/models/lamq/repos/ and returns all downloaded LookAtMyQuant models.
+func (p *Provider) isRepoDownloaded(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, completeMarkerName)); err == nil {
+		return !hasIncompletePartFiles(dir)
+	}
+	if hasIncompletePartFiles(dir) {
+		return false
+	}
+	// Accept manually copied complete directories only if config.json AND at least one weight file exist.
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); err != nil {
+		return false
+	}
+	hasWeights := false
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		low := strings.ToLower(d.Name())
+		if strings.HasSuffix(low, ".safetensors") || strings.HasSuffix(low, ".bin") || strings.HasSuffix(low, ".gguf") {
+			hasWeights = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return hasWeights
+}
+
+// ListModels scans <data_dir>/models/lamq/repos/ and returns only completely downloaded & verified models.
 func (p *Provider) ListModels(ctx context.Context) ([]providers.ModelInfo, error) {
 	root := p.reposDir()
 	entries, err := os.ReadDir(root)
@@ -714,6 +838,9 @@ func (p *Provider) ListModels(ctx context.Context) ([]providers.ModelInfo, error
 		}
 		dirName := entry.Name()
 		full := filepath.Join(root, dirName)
+		if !p.isRepoDownloaded(full) {
+			continue
+		}
 		repoID := strings.Replace(dirName, "--", "/", 1)
 		if markerBytes, err := os.ReadFile(filepath.Join(full, completeMarkerName)); err == nil {
 			var meta struct {
@@ -738,7 +865,8 @@ type hfTreeItem struct {
 	Path string `json:"path"`
 	Size int64  `json:"size"`
 	LFS  *struct {
-		Size int64 `json:"size"`
+		OID  string `json:"oid"`
+		Size int64  `json:"size"`
 	} `json:"lfs,omitempty"`
 }
 
@@ -747,6 +875,16 @@ func (f hfTreeItem) effectiveSize() int64 {
 		return f.LFS.Size
 	}
 	return f.Size
+}
+
+func (f hfTreeItem) expectedSHA256() string {
+	if f.LFS != nil {
+		oid := strings.TrimSpace(f.LFS.OID)
+		if len(oid) == 64 {
+			return oid
+		}
+	}
+	return ""
 }
 
 func shouldSkipRepoFile(relPath string) bool {
@@ -787,6 +925,8 @@ func (p *Provider) PullModel(ctx context.Context, modelID string, progress chan<
 	if err := os.MkdirAll(destRoot, 0o755); err != nil {
 		return err
 	}
+	// Remove any previous completion marker until every file is downloaded & verified.
+	_ = os.Remove(filepath.Join(destRoot, completeMarkerName))
 	cleanDest := filepath.Clean(destRoot) + string(os.PathSeparator)
 
 	var totalBytes int64
@@ -805,13 +945,25 @@ func (p *Provider) PullModel(ctx context.Context, modelID string, progress chan<
 		}
 
 		fileSize := f.effectiveSize()
-		// Skip already-downloaded files whose size matches
+		wantSHA := f.expectedSHA256()
+
+		// Skip already-downloaded files only when BOTH size AND SHA256 (if LFS) verify cleanly.
 		if st, err := os.Stat(targetPath); err == nil && !st.IsDir() && (fileSize == 0 || st.Size() == fileSize) {
-			completedBefore += fileSize
-			if totalBytes > 0 {
-				report("pulling", float64(completedBefore)*100.0/float64(totalBytes), fmt.Sprintf("[%d/%d] 已缓存 %s", idx+1, len(files), f.Path))
+			valid := true
+			if wantSHA != "" {
+				report("pulling", float64(completedBefore)*100.0/max(float64(totalBytes), 1), fmt.Sprintf("[%d/%d] 校验已缓存 %s (SHA256)...", idx+1, len(files), filepath.Base(f.Path)))
+				if verifyErr := process.VerifySHA256(targetPath, wantSHA); verifyErr != nil {
+					valid = false
+					_ = os.Remove(targetPath)
+				}
 			}
-			continue
+			if valid {
+				completedBefore += fileSize
+				if totalBytes > 0 {
+					report("pulling", float64(completedBefore)*100.0/float64(totalBytes), fmt.Sprintf("[%d/%d] 已校验 %s", idx+1, len(files), f.Path))
+				}
+				continue
+			}
 		}
 
 		// URL-encode path segments cleanly while preserving slashes.
@@ -820,7 +972,7 @@ func (p *Provider) PullModel(ctx context.Context, modelID string, progress chan<
 			segs[i] = url.PathEscape(segs[i])
 		}
 		fileURL := fmt.Sprintf("%s/%s/resolve/main/%s", baseURL, repoID, strings.Join(segs, "/"))
-		err := process.DownloadFile(ctx, fileURL, targetPath, "", func(stage string, filePct float64, msg string) {
+		err := process.DownloadFile(ctx, fileURL, targetPath, wantSHA, func(stage string, filePct float64, msg string) {
 			overallPct := 0.0
 			if totalBytes > 0 {
 				curBytes := float64(completedBefore) + float64(fileSize)*(filePct/100.0)
@@ -834,7 +986,7 @@ func (p *Provider) PullModel(ctx context.Context, modelID string, progress chan<
 			// If CN mirror failed mid-file, retry that file directly on huggingface.co.
 			if baseURL != "https://huggingface.co" && len(p.hfBaseOvr) == 0 && ctx.Err() == nil {
 				directURL := fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s", repoID, strings.Join(segs, "/"))
-				err = process.DownloadFile(ctx, directURL, targetPath, "", func(stage string, filePct float64, msg string) {
+				err = process.DownloadFile(ctx, directURL, targetPath, wantSHA, func(stage string, filePct float64, msg string) {
 					overallPct := 0.0
 					if totalBytes > 0 {
 						curBytes := float64(completedBefore) + float64(fileSize)*(filePct/100.0)
@@ -854,11 +1006,12 @@ func (p *Provider) PullModel(ctx context.Context, modelID string, progress chan<
 		"repo_id":      repoID,
 		"files":        len(files),
 		"total_bytes":  totalBytes,
+		"verified":     true,
 		"completed_at": time.Now().Format(time.RFC3339),
 	}, "", "  ")
 	_ = os.WriteFile(filepath.Join(destRoot, completeMarkerName), marker, 0o644)
 
-	report("done", 100, fmt.Sprintf("%s 下载完成", repoID))
+	report("done", 100, fmt.Sprintf("%s 下载并校验完成", repoID))
 	return nil
 }
 

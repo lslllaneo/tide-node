@@ -197,8 +197,8 @@ func RenderEngines(mgr *core.Manager, st *EnginesState, post func(func()), nav *
 				s.Align(s.Stretch),
 			).Children(func() {
 				ui.For(st.Cards, func(c core.ProviderStatusCard) string {
-					return fmt.Sprintf("%s|%v|%v|%v|%s|%s|%s|%s",
-						c.Meta.ID, c.Enabled, c.Health.Online, c.Env.Installed, c.Health.ActiveModel, c.Version, c.Health.ManagedMode, c.Health.Error)
+					return fmt.Sprintf("%s|%v|%v|%v|%s|%s|%s|%s|%s|%d",
+						c.Meta.ID, c.Enabled, c.Health.Online, c.Env.Installed, c.Meta.Resource, c.Health.ActiveModel, c.Version, c.Health.ManagedMode, c.Health.Error, c.ModelCount)
 				}, func(card core.ProviderStatusCard) {
 					id := card.Meta.ID
 					ic, bg, fg := engineIcon(id)
@@ -338,20 +338,68 @@ func RenderEngines(mgr *core.Manager, st *EnginesState, post func(func()), nav *
 
 						ui.Spacer()
 
-						// Meta info strip
-						ui.Row().Style(RowGap8).Children(func() {
-							ui.Text(fmt.Sprintf("127.0.0.1:%d", card.Meta.DefaultPort)).Style(MonoMuted)
-							ui.Text("·").Style(Faint)
-							ui.Text(envSummary(card.Env)).Style(Faint, Grow1, s.SingleLine(true))
-							if card.Health.ActiveModel != "" {
-								Pill(card.Health.ActiveModel, PillNeutral, false)
-							}
+						// Meta info strip: Public Gateway Path + Local Port + Installed Models + Active Model
+						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+							ui.Row().Style(RowGap6, s.Wrap(true)).Children(func() {
+								if card.PublicPath != "" {
+									Pill("对外 "+card.PublicPath, PillAccent, false)
+								}
+								if card.HasModels {
+									lbl := fmt.Sprintf("本地 %d 模型", card.ModelCount)
+									if id != "ollama" && id != "lamq" {
+										lbl = fmt.Sprintf("缓存 %d 项", card.ModelCount)
+									}
+									Pill(lbl, PillNeutral, false)
+								}
+								if card.Health.ActiveModel != "" {
+									Pill("运行中: "+card.Health.ActiveModel, PillGreen, true)
+								}
+							})
+							ui.Row().Style(RowGap8).Children(func() {
+								ui.Text(fmt.Sprintf("127.0.0.1:%d", card.Meta.DefaultPort)).Style(MonoMuted)
+								ui.Text("·").Style(Faint)
+								ui.Text(envSummary(card.Env)).Style(Faint, Grow1, s.SingleLine(true))
+							})
 						})
 
 						RowDivider()
 
 						// Footer Actions Row
 						ui.Row().Style(RowGap8, s.Width(s.Fill)).Children(func() {
+							// Instant CPU / GPU toggle on the System One decision card when bound to an Ollama model
+							if id == "decision" {
+								dc := mgr.Config().Providers.Decision
+								dMode := strings.ToLower(strings.TrimSpace(dc.Mode))
+								if (dMode == "ollama" || dMode == "auto") && strings.TrimSpace(dc.Model) != "" {
+									nextForceCPU := !dc.ForceCPU
+									btnTxt := "切到 GPU"
+									btnIc := IconZap
+									if !dc.ForceCPU {
+										btnTxt = "切回 CPU"
+										btnIc = IconCpu
+									}
+									IconBtn(btnIc, btnTxt, BtnSoftAccent, func() {
+										if err := mgr.SetDecisionDevice(nextForceCPU); err != nil {
+											nav.Toast(ToastError, "切换失败", err.Error())
+											return
+										}
+										if nextForceCPU {
+											nav.Toast(ToastSuccess, "System One 已切回纯 CPU", "0 显存占用，绕过 GPU 并发锁")
+										} else {
+											nav.Toast(ToastSuccess, "System One 已切至 GPU", "通过 Ollama GPU 加速并遵守并发锁")
+										}
+										RefreshEngines(mgr, st, post)
+									}).Tooltip("在纯 CPU (0 显存) 与 Ollama GPU 模式间即时切换")
+									IconBtn(IconX, "取消绑定", BtnGhost, func() {
+										if err := mgr.ClearDecisionModel(); err != nil {
+											nav.Toast(ToastError, "取消失败", err.Error())
+											return
+										}
+										nav.Toast(ToastInfo, "已取消决策模型绑定", "已恢复为内置 CPU 规则引擎")
+										RefreshEngines(mgr, st, post)
+									}).Tooltip("取消当前 Ollama 决策模型绑定")
+								}
+							}
 							// Version management on the left (for Immich / Ollama)
 							if card.CanUpgrade && card.Env.Installed {
 								if id == "immich_ml" {
