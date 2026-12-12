@@ -1,0 +1,301 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tide-node/internal/config"
+	"tide-node/internal/providers"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func textResp(code int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: code,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+type fakeBridge struct {
+	state atomic.Value
+	mu    sync.Mutex
+	logs  []string
+}
+
+func newFakeBridge(st string) *fakeBridge {
+	b := &fakeBridge{}
+	b.state.Store(st)
+	return b
+}
+
+func (b *fakeBridge) NodeStateString() string {
+	return b.state.Load().(string)
+}
+
+func (b *fakeBridge) HealthJSON(ctx context.Context) (string, any) {
+	st := b.NodeStateString()
+	return st, map[string]any{
+		"status":             st,
+		"accepting_gpu_jobs": st == "ready",
+	}
+}
+
+func (b *fakeBridge) AuditLog(remoteIP, method, redactedPath string, status int, latency time.Duration) {
+	b.mu.Lock()
+	b.logs = append(b.logs, method+" "+redactedPath)
+	b.mu.Unlock()
+}
+
+func TestGatewayPipeline_AuthRoutingDNDAndRedaction(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "127.0.0.1:11434":
+			resp := textResp(http.StatusOK, "data: ollama:"+r.URL.Path+"\n\n")
+			resp.Header.Set("Content-Type", "text/event-stream")
+			return resp, nil
+		case "127.0.0.1:3003":
+			return textResp(http.StatusOK, "immich:"+r.URL.Path), nil
+		case "127.0.0.1:3004":
+			return textResp(http.StatusOK, "decision:"+r.URL.Path), nil
+		case "127.0.0.1:3005":
+			return textResp(http.StatusOK, "vision:"+r.URL.Path), nil
+		case "127.0.0.1:3006":
+			return textResp(http.StatusOK, "whisper:"+r.URL.Path), nil
+		default:
+			return textResp(http.StatusBadGateway, "unknown host"), nil
+		}
+	})
+
+	uOllama, _ := url.Parse("http://127.0.0.1:11434")
+	uImmich, _ := url.Parse("http://127.0.0.1:3003")
+	uDecision, _ := url.Parse("http://127.0.0.1:3004")
+	uVision, _ := url.Parse("http://127.0.0.1:3005")
+	uWhisper, _ := url.Parse("http://127.0.0.1:3006")
+
+	bridge := newFakeBridge("ready")
+	gw := NewServer(config.GatewayConfig{
+		ListenAddr:        "127.0.0.1:0",
+		AllowedCIDRs:      []string{"127.0.0.1/32", "::1/128", "192.168.0.0/16"},
+		BearerToken:       "secret-token",
+		ImmichPathKey:     "imk_secret123",
+		GPUMaxConcurrency: 1,
+		GPUQueueTimeoutMs: 200,
+	}, bridge)
+	gw.SetTransport(rt)
+
+	gw.ReloadRoutes([]providers.RouteSpec{
+		{ProviderID: "ollama", Prefix: "/v1/", Upstream: uOllama, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU, SupportSSE: true},
+		{ProviderID: "immich_ml", Prefix: "/immich/", StripPrefix: "/immich", Upstream: uImmich, Auth: providers.AuthPathKey, Resource: providers.ResourceGPU},
+		{ProviderID: "decision", Prefix: "/v1/systemone", Upstream: uDecision, Auth: providers.AuthBearerToken, Resource: providers.ResourceCPU},
+		{ProviderID: "vision", Prefix: "/v1/vision/", Upstream: uVision, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU},
+		{ProviderID: "whisper", Prefix: "/v1/audio/", Upstream: uWhisper, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU},
+	})
+
+	h := gw.Handler()
+
+	// 1. Disallowed public IP -> 403
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.RemoteAddr = "8.8.8.8:12345"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for public IP, got %d", rec.Code)
+	}
+
+	// 2. IPv6 loopback & IPv6-mapped LAN IPv4 -> 200 on /health
+	for _, remote := range []string{"[::1]:5555", "[::ffff:192.168.1.50]:5555", "192.168.1.50:5555"} {
+		req = httptest.NewRequest(http.MethodGet, "/health", nil)
+		req.RemoteAddr = remote
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for /health from %s, got %d", remote, rec.Code)
+		}
+	}
+
+	// 3. Longest-prefix routing: /v1/systemone hits decision, NOT ollama
+	req = httptest.NewRequest(http.MethodPost, "/v1/systemone", strings.NewReader(`{}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "decision:/v1/systemone") {
+		t.Fatalf("expected decision upstream, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 3b. Longest-prefix routing: /v1/vision/analyze hits vision, NOT ollama
+	req = httptest.NewRequest(http.MethodPost, "/v1/vision/analyze", strings.NewReader(`{}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "vision:/v1/vision/analyze") {
+		t.Fatalf("expected vision upstream, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 3c. Longest-prefix routing: /v1/audio/transcriptions hits whisper, NOT ollama
+	req = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", strings.NewReader(`{}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "whisper:/v1/audio/transcriptions") {
+		t.Fatalf("expected whisper upstream, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 4. OpenAI /v1/chat/completions hits ollama
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ollama:/v1/chat/completions") {
+		t.Fatalf("expected ollama upstream, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// 5. Missing/bad bearer -> 401
+	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	// 6. Immich path key auth + double strip + log redaction
+	req = httptest.NewRequest(http.MethodPost, "/immich/imk_secret123/predict", nil)
+	req.RemoteAddr = "192.168.1.20:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "immich:/predict" {
+		t.Fatalf("expected stripped immich:/predict, got %d %q", rec.Code, rec.Body.String())
+	}
+	bridge.mu.Lock()
+	for _, entry := range bridge.logs {
+		if strings.Contains(entry, "imk_secret123") {
+			t.Fatalf("audit log leaked immich path key: %s", entry)
+		}
+	}
+	bridge.mu.Unlock()
+
+	// 7. Wrong Immich path key -> 401
+	req = httptest.NewRequest(http.MethodGet, "/immich/wrong_key/ping", nil)
+	req.RemoteAddr = "192.168.1.20:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong path key, got %d", rec.Code)
+	}
+
+	// 8. DND mode -> business route fast-fails 503 with Retry-After, /health returns 503 JSON
+	bridge.state.Store("dnd")
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.RemoteAddr = "192.168.1.20:4321"
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("X-Node-Status") != "dnd" || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 503 dnd with Retry-After, got %d header=%q", rec.Code, rec.Header().Get("X-Node-Status"))
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.RemoteAddr = "192.168.1.20:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected /health 503 in dnd, got %d", rec.Code)
+	}
+	var healthBody map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &healthBody); err != nil || healthBody["status"] != "dnd" {
+		t.Fatalf("unexpected /health body: %s", rec.Body.String())
+	}
+}
+
+func TestGatewayGPUSemaphore_CPUBypassesGPULock(t *testing.T) {
+	blockCh := make(chan struct{})
+	inFlight := make(chan struct{}, 1)
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:11434" {
+			select {
+			case inFlight <- struct{}{}:
+			default:
+			}
+			<-blockCh
+			return textResp(http.StatusOK, "gpu-done"), nil
+		}
+		return textResp(http.StatusOK, "cpu-ok"), nil
+	})
+
+	uGPU, _ := url.Parse("http://127.0.0.1:11434")
+	uCPU, _ := url.Parse("http://127.0.0.1:3004")
+
+	bridge := newFakeBridge("ready")
+	gw := NewServer(config.GatewayConfig{
+		AllowedCIDRs:      []string{"127.0.0.1/32"},
+		BearerToken:       "tok",
+		GPUMaxConcurrency: 1,
+		GPUQueueTimeoutMs: 120,
+	}, bridge)
+	gw.SetTransport(rt)
+	gw.ReloadRoutes([]providers.RouteSpec{
+		{ProviderID: "ollama", Prefix: "/v1/", Upstream: uGPU, Auth: providers.AuthBearerToken, Resource: providers.ResourceGPU},
+		{ProviderID: "decision", Prefix: "/v1/systemone", Upstream: uCPU, Auth: providers.AuthBearerToken, Resource: providers.ResourceCPU},
+	})
+	h := gw.Handler()
+
+	// Start 1 slow GPU request holding the single GPU semaphore slot.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.RemoteAddr = "127.0.0.1:1001"
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-inFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight GPU request")
+	}
+
+	// CPU request must bypass GPU lock immediately.
+	cpuReq := httptest.NewRequest(http.MethodPost, "/v1/systemone", nil)
+	cpuReq.RemoteAddr = "127.0.0.1:1002"
+	cpuReq.Header.Set("Authorization", "Bearer tok")
+	cpuRec := httptest.NewRecorder()
+	h.ServeHTTP(cpuRec, cpuReq)
+	if cpuRec.Code != http.StatusOK || cpuRec.Body.String() != "cpu-ok" {
+		t.Fatalf("expected CPU route to bypass GPU lock, got %d %q", cpuRec.Code, cpuRec.Body.String())
+	}
+
+	// Second concurrent GPU request must return 429 after short timeout.
+	gpuReq2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	gpuReq2.RemoteAddr = "127.0.0.1:1003"
+	gpuReq2.Header.Set("Authorization", "Bearer tok")
+	gpuRec2 := httptest.NewRecorder()
+	h.ServeHTTP(gpuRec2, gpuReq2)
+	if gpuRec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for 2nd concurrent GPU request, got %d", gpuRec2.Code)
+	}
+
+	close(blockCh)
+	wg.Wait()
+}

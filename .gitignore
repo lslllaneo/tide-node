@@ -1,0 +1,20 @@
+# Local runtime config & secrets
+config.yaml
+portable.flag
+TideNodeData/
+
+# Build binaries & temp files
+*.exe
+*.exe~
+*.log
+*.tmp
+
+# Local discussion notes
+基于Go+MyGo*.md
+请把这份*.md
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

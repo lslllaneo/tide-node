@@ -1,0 +1,53 @@
+ollama:
+  portable_url:
+    default: "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+    cn: "https://gh-proxy.com/https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+  recommended_models_12gb:
+    - id: "qwen3.5:9b"
+      label: "原生多模态主力（文本+图像，12GB 全显存流畅，约 6.5GB）"
+      vram_mb: 6600
+    - id: "qwen4:35b-a3b"
+      label: "最新旗舰 MoE（35B/3B 激活，需配合 32GB 内存卸载或低比特量化）"
+      vram_mb: 11800
+    - id: "qwen3.5:4b"
+      label: "高速轻量多模态（照片批量打标/快检，约 3.2GB 显存）"
+      vram_mb: 3300
+    - id: "qwen3.5:0.8b"
+      label: "超轻开源决策小模型（适合 System One 纯 CPU 零显存分类）"
+      vram_mb: 600
+    - id: "qwen3-embedding:0.6b"
+      label: "新一代多语种向量检索模型（约 0.6GB 显存）"
+      vram_mb: 650
+
+immich_ml:
+  uv_url:
+    default: "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
+    cn: "https://gh-proxy.com/https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
+  source_zip_url:
+    default: "https://github.com/immich-app/immich/archive/refs/heads/main.zip"
+    cn: "https://gh-proxy.com/https://github.com/immich-app/immich/archive/refs/heads/main.zip"
+  python_version: "3.11"
+  default_extra: "cuda"
+  pypi_mirror_cn: "https://mirrors.aliyun.com/pypi/simple/"
+  hf_mirror_cn: "https://hf-mirror.com"
+
+decision:
+  engine: "ollaya"
+  default_model: "laya-multilingual-322m"
+  device: "cpu"
+  binary_url:
+    default: ""
+    cn: ""
+
+vision:
+  default_extra: "cuda"
+  default_tagger_model: "SmilingWolf/wd-swinv2-tagger-v3"
+  anime_face_repo: "deepghs/anime_face_detection"
+  anime_face_file: "face_detect_v1.4_s/model.onnx"
+  ccip_repo: "deepghs/ccip_onnx"
+  ccip_file: "ccip-caformer-24-randaug-pruned/model_feat.onnx"
+  siglip_repo: "onnx-community/siglip2-base-patch16-224-ONNX"
+
+whisper:
+  default_extra: "cuda"
+  default_model: "large-v3-turbo"
