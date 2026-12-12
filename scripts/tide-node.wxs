@@ -1,4 +1,5 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="Tide Node"
            Manufacturer="Tide Node"
            Version="$(var.ProductVersion)"
@@ -8,6 +9,13 @@
 
     <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 Tide Node，请先卸载后再安装旧版本。" />
     <MediaTemplate EmbedCab="yes" />
+
+    <!-- Cleanly close (or terminate if unresponsive) running Tide Node during install/upgrade/uninstall -->
+    <util:CloseApplication Id="CloseTideNode"
+                           Target="tide-node.exe"
+                           CloseMessage="yes"
+                           TerminateProcess="1"
+                           RebootPrompt="no" />
 
     <Icon Id="AppIcon.exe" SourceFile="$(var.ExePath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />

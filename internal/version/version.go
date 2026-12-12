@@ -4,16 +4,16 @@ import "fmt"
 
 // Injected via -ldflags at build time (see scripts/build.ps1).
 var (
-	Version   = "0.8.0"
+	Version   = "0.8.1"
 	Commit    = "dev"
 	BuildDate = ""
 )
 
-// Display returns a concise human-readable version string such as "v0.8.0" or "v0.8.0 (a1b2c3d · 2026-12-13)".
+// Display returns a concise human-readable version string such as "v0.8.1" or "v0.8.1 (a1b2c3d · 2026-12-13)".
 func Display() string {
 	v := Version
 	if v == "" {
-		v = "0.8.0"
+		v = "0.8.1"
 	}
 	if v[0] != 'v' {
 		v = "v" + v

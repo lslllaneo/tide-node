@@ -54,7 +54,23 @@ func (a *AppController) Run() error {
 	app.SetName("Tide Node")
 	app.SetVersion(version.Version)
 
-	if !app.RequestSingleInstanceLock() {
+	// Guard against a zombie previous instance (e.g. an older version stuck after MSI WM_ENDSESSION)
+	// holding MyGo's single-instance file lock without answering the socket. Healthy instances answer
+	// in <50ms; if still waiting after 3s, reap unresponsive zombie sibling processes automatically.
+	lockDone := make(chan struct{})
+	go func() {
+		select {
+		case <-lockDone:
+			return
+		case <-time.After(3 * time.Second):
+			if n := terminateOtherTideNodeProcesses(); n > 0 {
+				log.Printf("已自动清理 %d 个无响应的旧 Tide Node 残留进程", n)
+			}
+		}
+	}()
+	gotLock := app.RequestSingleInstanceLock()
+	close(lockDone)
+	if !gotLock {
 		log.Println("Tide Node 已在运行中，已唤醒现有实例")
 		return nil
 	}
@@ -66,18 +82,32 @@ func (a *AppController) Run() error {
 	// Critical for Tray Residency + Close-to-Destroy: keep app running when all windows are destroyed.
 	app.OnWindowAllClosed(func() {})
 
-	app.OnBeforeQuit(func(_ *mygo.QuitEvent) {
-		a.mgr.Shutdown(context.Background())
-	})
-	app.OnWillQuit(func(_ *mygo.QuitEvent) {
+	app.OnBeforeQuit(func(ev *mygo.QuitEvent) {
+		// Unsubscribe tray updates before shutting down so state transitions don't touch a dying UI loop.
 		if a.unsubTray != nil {
 			a.unsubTray()
+			a.unsubTray = nil
+		}
+		// Hard-exit safety net: guarantees the process releases its single-instance lock even if
+		// Windows MSI Restart Manager sends WM_ENDSESSION or a driver blocks exit.
+		time.AfterFunc(8*time.Second, func() { os.Exit(0) })
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		a.mgr.Shutdown(ctx)
+		cancel()
+		_ = ev
+	})
+	app.OnWillQuit(func(ev *mygo.QuitEvent) {
+		if a.unsubTray != nil {
+			a.unsubTray()
+			a.unsubTray = nil
 		}
 		if a.offSuspend != nil {
 			a.offSuspend()
+			a.offSuspend = nil
 		}
 		if a.offResume != nil {
 			a.offResume()
+			a.offResume = nil
 		}
 		a.mu.Lock()
 		t := a.tray
@@ -86,6 +116,14 @@ func (a *AppController) Run() error {
 		if t != nil {
 			t.Destroy()
 		}
+		// MyGo's WM_ENDSESSION path (triggered by MSI upgrades) runs OnBeforeQuit + OnWillQuit
+		// without calling backend().Quit(), leaving the process alive holding the single-instance lock.
+		// Explicitly exit shortly after cleanup finishes so upgrades and restarts never hang.
+		exitDelay := 1200 * time.Millisecond
+		if ev != nil && ev.SessionEnding {
+			exitDelay = 200 * time.Millisecond
+		}
+		time.AfterFunc(exitDelay, func() { os.Exit(0) })
 	})
 
 	app.WhenReady(func() {

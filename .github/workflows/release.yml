@@ -128,8 +128,10 @@ jobs:
           $msiVer = ($ver -split "-")[0]
           dotnet tool install --global wix --version 5.0.2
           $wixExe = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          & $wixExe extension add -g WixToolset.Util.wixext/5.0.2
           $exeFull = (Resolve-Path "dist/tide-node.exe").Path
           & $wixExe build scripts/tide-node.wxs `
+            -ext WixToolset.Util.wixext `
             -arch x64 `
             -d "ProductVersion=$msiVer" `
             -d "ExePath=$exeFull" `
