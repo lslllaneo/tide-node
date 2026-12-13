@@ -115,6 +115,7 @@ def main() -> int:
     port = os.environ.get("LAMQ_PORT", "3007").strip() or "3007"
     device = os.environ.get("LAMQ_DEVICE", "cuda").strip() or "cuda"
     router_mode = os.environ.get("LAMQ_ROUTER_MODE", "stock").strip()
+    model_id = os.environ.get("LAMQ_MODEL_ID", "").strip()
 
     child_env = _build_child_env()
     base_cmd = _find_lamq_base_cmd()
@@ -127,6 +128,8 @@ def main() -> int:
         cmd.extend(["--device", device])
     if router_mode and "--router-mode" in help_text:
         cmd.extend(["--router-mode", router_mode])
+    if model_id and "--model-id" in help_text:
+        cmd.extend(["--model-id", model_id])
 
     print(f"[lamq-runner] launching: {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(cmd, env=child_env)

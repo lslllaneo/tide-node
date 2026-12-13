@@ -148,11 +148,11 @@ func (p *Provider) inspectRuntime() (complete bool, partial bool, missing []stri
 	_, hasVersion := os.Stat(p.versionFilePath())
 
 	sitePkgs := p.sitePackagesDir()
+	dev := strings.ToLower(p.deviceName())
 	requiredPkgs := []struct {
 		dir   string
 		label string
 	}{
-		{"torch", "PyTorch"},
 		{"transformers", "transformers"},
 		{"safetensors", "safetensors"},
 		{"tokenizers", "tokenizers"},
@@ -161,6 +161,18 @@ func (p *Provider) inspectRuntime() (complete bool, partial bool, missing []stri
 		{"PIL", "pillow"},
 	}
 	var missingPkgs []string
+	if !p.hasInstalledTorch(dev) {
+		if dev == "cuda" {
+			missingPkgs = append(missingPkgs, "PyTorch (CUDA)")
+		} else {
+			missingPkgs = append(missingPkgs, "PyTorch")
+		}
+	}
+	if dev == "cuda" {
+		if _, err := os.Stat(filepath.Join(sitePkgs, "triton")); err != nil {
+			missingPkgs = append(missingPkgs, "triton-windows")
+		}
+	}
 	for _, pkg := range requiredPkgs {
 		if _, err := os.Stat(filepath.Join(sitePkgs, pkg.dir)); err != nil {
 			missingPkgs = append(missingPkgs, pkg.label)
@@ -192,14 +204,15 @@ func (p *Provider) inspectRuntime() (complete bool, partial bool, missing []stri
 }
 
 func (p *Provider) verifyRuntimeImports(ctx context.Context) error {
+	checkExpr := "import torch, transformers, safetensors, tokenizers, huggingface_hub, numpy, PIL, runtime_mlx.cli, runtime_cuda"
+	if strings.EqualFold(p.deviceName(), "cuda") {
+		checkExpr = "import torch, triton, transformers, safetensors, tokenizers, huggingface_hub, numpy, PIL, runtime_mlx.cli, runtime_cuda; assert torch.cuda.is_available(), f'PyTorch CUDA 不可用: {torch.__version__}'"
+	}
 	var lastLine string
 	err := process.RunCommandHidden(ctx, process.StartOptions{
 		Binary: p.venvPythonPath(),
-		Args: []string{
-			"-c",
-			"import torch, transformers, safetensors, tokenizers, huggingface_hub, numpy, PIL, runtime_mlx.cli, runtime_cuda",
-		},
-		Dir: p.engineDir(),
+		Args:   []string{"-c", checkExpr},
+		Dir:    p.engineDir(),
 	}, func(line string) {
 		if strings.TrimSpace(line) != "" {
 			lastLine = strings.TrimSpace(line)
@@ -502,11 +515,12 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 	if p.hasInstalledTorch(dev) {
 		report("pulling", 74, fmt.Sprintf("检测到已安装 PyTorch (%s)，跳过重复下载...", strings.ToUpper(dev)))
 	} else if dev == "cuda" {
-		report("pulling", 50, "正在安装 PyTorch CUDA 12.4 运行时（体积较大，请耐心等待）...")
+		report("pulling", 50, "正在安装 PyTorch 2.14.0 CUDA 12.6 运行时（体积较大，请耐心等待）...")
 		torchArgs := []string{
 			"pip", "install", "--python", p.venvPythonPath(),
-			"--index-url", "https://download.pytorch.org/whl/cu124",
-			"torch",
+			"--index-url", "https://download.pytorch.org/whl/cu126",
+			"--reinstall-package", "torch",
+			"torch==2.14.0",
 		}
 		lines := 0
 		if err := process.RunCommandHidden(ctx, process.StartOptions{
@@ -535,8 +549,7 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 		}
 	}
 
-	// Core runtime dependencies + LookAtMyQuant package itself.
-	// Note: PyTorch cu124 wheels on Windows already bundle cublas64_12/cudart64_12 under torch/lib.
+	// Core runtime dependencies + Windows Triton (PyTorch on Windows does not bundle triton).
 	corePkgs := []string{
 		"huggingface_hub",
 		"safetensors",
@@ -545,46 +558,34 @@ func (p *Provider) Install(ctx context.Context, progress chan<- providers.Progre
 		"numpy",
 		"pillow",
 	}
+	if dev == "cuda" {
+		corePkgs = append(corePkgs, "triton-windows>=3.8,<3.9")
+	}
 
-	report("pulling", 76, "正在安装 HuggingFace 与核心推理依赖...")
+	report("pulling", 76, "正在安装 HuggingFace、Triton 与核心推理依赖...")
 	if err := process.RunCommandHidden(ctx, process.StartOptions{
 		Binary: uvBin,
 		Args:   append([]string{"pip", "install", "--python", p.venvPythonPath()}, corePkgs...),
 		Dir:    engDir,
 		Env:    uvEnv,
 	}, func(line string) {
-		report("pulling", 82, line)
+		report("pulling", 84, line)
 	}); err != nil {
 		return fmt.Errorf("安装 LookAtMyQuant 核心依赖失败: %w", err)
 	}
 
-	// Install LookAtMyQuant package from extracted local source.
-	// Try standard editable install first; if upstream declares macOS-only mlx deps unconditionally,
-	// fall back to --no-deps since all Windows CUDA dependencies are installed above.
-	report("pulling", 86, "正在安装 LookAtMyQuant 运行时包...")
-	pkgTarget := srcDir
-	if dev == "cuda" {
-		pkgTarget = srcDir + "[cuda]"
-	}
+	// Always install LookAtMyQuant with --no-deps so upstream's [cuda] extra (which pins unindexed
+	// torch==2.14.0) can never overwrite our CUDA PyTorch wheel with PyPI's CPU-only torch wheel.
+	report("pulling", 88, "正在安装 LookAtMyQuant 运行时包...")
 	if err := process.RunCommandHidden(ctx, process.StartOptions{
 		Binary: uvBin,
-		Args:   []string{"pip", "install", "--python", p.venvPythonPath(), "-e", pkgTarget},
+		Args:   []string{"pip", "install", "--python", p.venvPythonPath(), "--no-deps", "-e", srcDir},
 		Dir:    engDir,
 		Env:    uvEnv,
 	}, func(line string) {
-		report("pulling", 92, line)
+		report("pulling", 95, line)
 	}); err != nil {
-		report("pulling", 93, "检测到平台可选依赖差异，使用兼容模式安装 LookAtMyQuant...")
-		if err2 := process.RunCommandHidden(ctx, process.StartOptions{
-			Binary: uvBin,
-			Args:   []string{"pip", "install", "--python", p.venvPythonPath(), "--no-deps", "-e", srcDir},
-			Dir:    engDir,
-			Env:    uvEnv,
-		}, func(line string) {
-			report("pulling", 96, line)
-		}); err2 != nil {
-			return fmt.Errorf("安装 LookAtMyQuant 包失败: %w", err2)
-		}
+		return fmt.Errorf("安装 LookAtMyQuant 包失败: %w", err)
 	}
 
 	if err := p.ensureWindowsShim(); err != nil {
@@ -732,6 +733,7 @@ func (p *Provider) startWithRepoLocked(ctx context.Context, repoID, localDir str
 	portStr := strconv.Itoa(p.Meta().DefaultPort)
 	env := []string{
 		"LAMQ_MODEL_DIR=" + localDir,
+		"LAMQ_MODEL_ID=" + repoID,
 		"LAMQ_HOST=127.0.0.1",
 		"LAMQ_PORT=" + portStr,
 		"LAMQ_DEVICE=" + p.deviceName(),

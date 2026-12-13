@@ -219,12 +219,21 @@ func TestLAMQCheckEnvRoutesPullListAndDelete(t *testing.T) {
 		t.Fatalf("expected partial install to report Installed=false & CanAutoFix=true, got %+v", repPartial)
 	}
 
-	// 9. Complete install (lamq.exe + all core site-packages + version.txt) reports Installed=true.
+	// 9. CPU-only torch or missing triton in CUDA mode must report Installed=false & CanAutoFix=true.
 	_ = os.WriteFile(p.venvLamqExePath(), []byte("stub"), 0o644)
-	for _, pkg := range []string{"torch", "transformers", "safetensors", "tokenizers", "huggingface_hub", "numpy", "PIL"} {
+	for _, pkg := range []string{"torch", "torch-2.14.0.dist-info", "transformers", "safetensors", "tokenizers", "huggingface_hub", "numpy", "PIL"} {
 		_ = os.MkdirAll(filepath.Join(p.sitePackagesDir(), pkg), 0o755)
 	}
 	_ = os.WriteFile(p.versionFilePath(), []byte("main"), 0o644)
+	repCPU := p.CheckEnv(context.Background())
+	if !repCPU.Ready || repCPU.Installed || !repCPU.CanAutoFix {
+		t.Fatalf("expected CPU-only torch / missing triton in CUDA mode to require repair, got %+v", repCPU)
+	}
+
+	// 10. Complete CUDA install (lamq.exe + torch +cu + triton + core site-packages + version.txt) reports Installed=true.
+	for _, pkg := range []string{"torch-2.14.0+cu126.dist-info", "triton"} {
+		_ = os.MkdirAll(filepath.Join(p.sitePackagesDir(), pkg), 0o755)
+	}
 	rep2 := p.CheckEnv(context.Background())
 	if !rep2.Ready || !rep2.Installed {
 		t.Fatalf("expected Installed=true, got %+v", rep2)
