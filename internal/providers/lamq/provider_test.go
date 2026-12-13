@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -226,5 +228,77 @@ func TestLAMQCheckEnvRoutesPullListAndDelete(t *testing.T) {
 	rep2 := p.CheckEnv(context.Background())
 	if !rep2.Ready || !rep2.Installed {
 		t.Fatalf("expected Installed=true, got %+v", rep2)
+	}
+}
+
+func TestWindowsPreadShimOffsetAndEOF(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only os.pread shim test")
+	}
+	pyBin, err := exec.LookPath("python")
+	if err != nil {
+		t.Skip("python not available in PATH")
+	}
+
+	tmp := t.TempDir()
+	sitePath := filepath.Join(tmp, "sitecustomize_test.py")
+	runnerPath := filepath.Join(tmp, "runner_test.py")
+	dataPath := filepath.Join(tmp, "sample.bin")
+	if err := os.WriteFile(sitePath, []byte(winSiteCustomizePy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runnerPath, embeddedRunnerPy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := make([]byte, 8192)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xFF)
+	}
+	if err := os.WriteFile(dataPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	verifyScript := `import importlib.util, os, sys
+from concurrent.futures import ThreadPoolExecutor
+
+site_path, runner_path, data_path = sys.argv[1:4]
+expected = open(data_path, "rb").read()
+
+def verify_pread(label):
+    fd = os.open(data_path, os.O_RDONLY)
+    try:
+        # Non-zero offsets must return exact slices, not offset 0.
+        for off, size in ((0, 32), (17, 64), (4096, 128), (8180, 32), (8192, 16), (9000, 16)):
+            got = os.pread(fd, size, off)
+            want = expected[off:off + size]
+            assert got == want, f"{label} mismatch at off={off}, size={size}: got {len(got)}B"
+        def check(off):
+            got = os.pread(fd, 37, off)
+            assert got == expected[off:off + 37], f"{label} concurrent mismatch at {off}"
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(check, range(0, len(expected) - 40, 19)))
+    finally:
+        os.close(fd)
+
+# 1. Verify winSiteCustomizePy
+if hasattr(os, "pread"):
+    delattr(os, "pread")
+spec = importlib.util.spec_from_file_location("sc_mod", site_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+verify_pread("sitecustomize")
+
+# 2. Verify runner.py polyfill
+delattr(os, "pread")
+spec2 = importlib.util.spec_from_file_location("runner_mod", runner_path)
+mod2 = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(mod2)
+mod2._install_win_pread_polyfill()
+verify_pread("runner")
+`
+	cmd := exec.Command(pyBin, "-c", verifyScript, sitePath, runnerPath, dataPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Windows os.pread verification failed: %v\n%s", err, string(out))
 	}
 }

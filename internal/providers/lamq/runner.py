@@ -25,18 +25,12 @@ def _install_win_pread_polyfill() -> None:
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-    class _OFFSET(ctypes.Structure):
-        _fields_ = [("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD)]
-
-    class _DUMMYUNION(ctypes.Union):
-        _fields_ = [("s", _OFFSET), ("Pointer", wintypes.LPVOID)]
-
     class OVERLAPPED(ctypes.Structure):
-        _anonymous_ = ("u",)
         _fields_ = [
             ("Internal", ctypes.c_void_p),
             ("InternalHigh", ctypes.c_void_p),
-            ("u", _DUMMYUNION),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
             ("hEvent", wintypes.HANDLE),
         ]
 

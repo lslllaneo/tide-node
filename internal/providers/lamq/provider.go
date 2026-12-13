@@ -758,7 +758,7 @@ func (p *Provider) startWithRepoLocked(ctx context.Context, repoID, localDir str
 	p.activeModel = repoID
 	p.mu.Unlock()
 
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := time.Now().Add(240 * time.Second)
 	for time.Now().Before(deadline) {
 		if p.ping(ctx) {
 			return nil
@@ -772,11 +772,13 @@ func (p *Provider) startWithRepoLocked(ctx context.Context, repoID, localDir str
 		}
 		select {
 		case <-ctx.Done():
+			_ = p.Stop(context.Background())
 			return ctx.Err()
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	return fmt.Errorf("LookAtMyQuant 在 %s 启动超时（模型加载时间过长）", p.baseURL())
+	_ = p.Stop(context.Background())
+	return fmt.Errorf("LookAtMyQuant 在 %s 启动超时（模型加载或首轮编译时间过长）", p.baseURL())
 }
 
 func (p *Provider) Stop(ctx context.Context) error {
@@ -1280,18 +1282,12 @@ if sys.platform == "win32":
 
         _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-        class _OVOffset(ctypes.Structure):
-            _fields_ = [("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD)]
-
-        class _OVUnion(ctypes.Union):
-            _fields_ = [("s", _OVOffset), ("Pointer", wintypes.LPVOID)]
-
         class _OVERLAPPED(ctypes.Structure):
-            _anonymous_ = ("u",)
             _fields_ = [
                 ("Internal", ctypes.c_void_p),
                 ("InternalHigh", ctypes.c_void_p),
-                ("u", _OVUnion),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
                 ("hEvent", wintypes.HANDLE),
             ]
 
