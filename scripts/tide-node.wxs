@@ -5,6 +5,7 @@
            Version="$(var.ProductVersion)"
            UpgradeCode="7E9C4B6A-3D2F-4E81-A95B-1C8D6F4E2A10"
            Scope="perUser"
+           Codepage="65001"
            Compressed="yes">
 
     <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 Tide Node，请先卸载后再安装旧版本。" />
